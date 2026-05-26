@@ -425,24 +425,16 @@ def api_analysis_fetch():
     if not usernames:
         return jsonify({"ok": False, "error": "No accounts rated 4 or 5 yet"})
 
-    apify_token = os.environ.get("apify_api_giyd3FbaODquOhVLqWb8hqvdifO1tL2")
-    # Try alternate env var name patterns
+    # Use same token loading as scrape.py
+    apify_token = os.environ.get("APIFY_API_TOKEN")
     if not apify_token:
+        # Fallback: scan all env vars for any apify key
         for key, val in os.environ.items():
-            if "apify" in key.lower():
+            if "apify" in key.lower() and val and len(val) > 10:
                 apify_token = val
                 break
     if not apify_token:
-        # Load from config.yaml
-        try:
-            with open(os.path.join(os.path.dirname(__file__), "config.yaml")) as f:
-                cfg = yaml.safe_load(f)
-                apify_token = cfg.get("apify_api_key", "")
-        except Exception:
-            pass
-
-    if not apify_token:
-        return jsonify({"ok": False, "error": "Apify API key not configured"})
+        return jsonify({"ok": False, "error": "Apify API key not found. Add APIFY_API_TOKEN in Railway Variables."})
 
     def run_fetch():
         global analysis_status
@@ -1953,15 +1945,27 @@ function fmtNum(n) {
 
 async function fetchPosts() {
   const btn = document.getElementById('fetch-posts-btn');
-  btn.disabled = true; btn.textContent = 'Fetching…';
-  document.getElementById('analysis-progress').style.display = 'block';
-  const res = await fetch('/api/analysis/fetch', {method:'POST'});
-  const data = await res.json();
-  if (data.ok) {
-    pollAnalysisStatus();
-  } else {
+  const progress = document.getElementById('analysis-progress');
+  const stage = document.getElementById('analysis-stage');
+  if (!btn) return;
+  btn.disabled = true; btn.textContent = '⏳ Starting…';
+  progress.style.display = 'block';
+  stage.style.color = '#888';
+  stage.textContent = 'Connecting…';
+  try {
+    const res = await fetch('/api/analysis/fetch', {method:'POST'});
+    const data = await res.json();
+    if (data.ok) {
+      pollAnalysisStatus();
+    } else {
+      btn.disabled = false; btn.textContent = '🔄 Fetch Latest Content';
+      stage.style.color = '#dc2626';
+      stage.textContent = '❌ ' + (data.error || 'Could not start');
+    }
+  } catch(e) {
     btn.disabled = false; btn.textContent = '🔄 Fetch Latest Content';
-    document.getElementById('analysis-stage').textContent = 'Error: ' + (data.error || 'Could not start');
+    stage.style.color = '#dc2626';
+    stage.textContent = '❌ Network error: ' + e.message;
   }
 }
 
