@@ -1948,13 +1948,9 @@ async function loadAnalysis() {
       const comments = p.comments ? '💬 ' + fmtNum(p.comments) : '';
       const date = p.post_timestamp ? new Date(p.post_timestamp).toLocaleDateString('en-US',{month:'short',day:'numeric',year:'numeric'}) : '';
       const metrics = [views, likes, comments].filter(Boolean).join('  ·  ');
-      return '<a href="' + p.url + '" target="_blank" style="display:flex;align-items:center;justify-content:space-between;' +
-        'padding:10px 14px;border-radius:8px;text-decoration:none;color:#111;background:#fff;' +
-        'border:1px solid #eee;transition:background .15s" ' +
-        'onmouseover="this.style.background=\'#f9f9f9\'" onmouseout="this.style.background=\'#fff\'">' +
-        '<span style="font-size:13px;color:#555;flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-right:16px">' +
-          (p.caption || 'View post →') +
-        '</span>' +
+      var cap = p.caption ? p.caption.substring(0, 80) : 'View post';
+      return '<a href="' + p.url + '" target="_blank" style="display:flex;align-items:center;justify-content:space-between;padding:10px 14px;border-radius:8px;text-decoration:none;color:#111;background:#fff;border:1px solid #eee;">' +
+        '<span style="font-size:13px;color:#555;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;margin-right:16px">' + cap + '</span>' +
         '<span style="font-size:12px;color:#888;white-space:nowrap;margin-right:16px">' + metrics + '</span>' +
         '<span style="font-size:11px;color:#bbb;white-space:nowrap">' + date + '</span>' +
         '</a>';
