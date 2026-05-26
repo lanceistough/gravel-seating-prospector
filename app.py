@@ -92,6 +92,20 @@ def init_db():
             created_at  TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
             accepted_at TIMESTAMP
         );
+        CREATE TABLE IF NOT EXISTS posts (
+            id INTEGER PRIMARY KEY,
+            prospect_id INTEGER REFERENCES prospects(id),
+            shortcode TEXT UNIQUE NOT NULL,
+            url TEXT DEFAULT '',
+            type TEXT DEFAULT 'image',
+            thumbnail TEXT DEFAULT '',
+            caption TEXT DEFAULT '',
+            likes INTEGER DEFAULT 0,
+            comments INTEGER DEFAULT 0,
+            video_views INTEGER DEFAULT 0,
+            post_timestamp TIMESTAMP,
+            scraped_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
     """)
     # Migrate old ratings table if it has the old schema (prospect_id UNIQUE only)
     cols = [r[1] for r in db.execute("PRAGMA table_info(ratings)").fetchall()]
@@ -354,6 +368,7 @@ def api_exclude():
     return jsonify({"ok": True})
 
 scrape_status = {"running": False, "stage": "", "pct": 0, "error": ""}
+analysis_status = {"running": False, "stage": "", "pct": 0, "error": ""}
 
 @app.route("/api/scrape", methods=["POST"])
 @login_required
@@ -387,6 +402,201 @@ def api_scrape():
 @login_required
 def api_scrape_status():
     return jsonify(scrape_status)
+
+
+@app.route("/api/analysis/fetch", methods=["POST"])
+@login_required
+def api_analysis_fetch():
+    global analysis_status
+    if analysis_status["running"]:
+        return jsonify({"ok": False, "error": "Already running"})
+
+    db = get_db()
+    # Get usernames of prospects rated >= 4 by any user
+    rows = db.execute("""
+        SELECT DISTINCT p.username, p.id
+        FROM prospects p
+        JOIN ratings r ON r.prospect_id = p.id
+        WHERE r.rating >= 4
+          AND (p.excluded IS NULL OR p.excluded = '')
+    """).fetchall()
+    usernames = [r["username"] for r in rows]
+
+    if not usernames:
+        return jsonify({"ok": False, "error": "No accounts rated 4 or 5 yet"})
+
+    apify_token = os.environ.get("apify_api_giyd3FbaODquOhVLqWb8hqvdifO1tL2")
+    # Try alternate env var name patterns
+    if not apify_token:
+        for key, val in os.environ.items():
+            if "apify" in key.lower():
+                apify_token = val
+                break
+    if not apify_token:
+        # Load from config.yaml
+        try:
+            with open(os.path.join(os.path.dirname(__file__), "config.yaml")) as f:
+                cfg = yaml.safe_load(f)
+                apify_token = cfg.get("apify_api_key", "")
+        except Exception:
+            pass
+
+    if not apify_token:
+        return jsonify({"ok": False, "error": "Apify API key not configured"})
+
+    def run_fetch():
+        global analysis_status
+        analysis_status = {"running": True, "stage": f"Fetching posts for {len(usernames)} creators…", "pct": 5, "error": ""}
+        try:
+            from apify_client import ApifyClient
+            client = ApifyClient(apify_token)
+
+            # Batch into groups of 20 to avoid huge single runs
+            batch_size = 20
+            all_posts = []
+            for i in range(0, len(usernames), batch_size):
+                batch = usernames[i:i+batch_size]
+                pct = 5 + int((i / len(usernames)) * 85)
+                analysis_status["stage"] = f"Scraping batch {i//batch_size + 1}… ({i+len(batch)}/{len(usernames)} accounts)"
+                analysis_status["pct"] = pct
+                run = client.actor("apify/instagram-scraper").call(run_input={
+                    "usernames": batch,
+                    "resultsType": "posts",
+                    "resultsLimit": 30,
+                })
+                for item in client.dataset(run["defaultDatasetId"]).iterate_items():
+                    all_posts.append(item)
+
+            analysis_status["stage"] = "Saving posts to database…"
+            analysis_status["pct"] = 92
+
+            db2 = sqlite3.connect(DB_PATH, timeout=15)
+            db2.row_factory = sqlite3.Row
+            inserted = 0
+            for post in all_posts:
+                username = post.get("ownerUsername") or post.get("username", "")
+                if not username:
+                    continue
+                prospect = db2.execute("SELECT id FROM prospects WHERE username=?", [username]).fetchone()
+                if not prospect:
+                    continue
+                shortcode = post.get("shortCode") or post.get("id", "")
+                if not shortcode:
+                    continue
+                caption = (post.get("caption") or post.get("alt") or "")[:300]
+                timestamp = post.get("timestamp") or post.get("takenAtTimestamp")
+                try:
+                    db2.execute("""
+                        INSERT INTO posts (prospect_id, shortcode, url, type, thumbnail,
+                            caption, likes, comments, video_views, post_timestamp)
+                        VALUES (?,?,?,?,?,?,?,?,?,?)
+                        ON CONFLICT(shortcode) DO UPDATE SET
+                            likes=excluded.likes, comments=excluded.comments,
+                            video_views=excluded.video_views, scraped_at=CURRENT_TIMESTAMP
+                    """, [
+                        prospect["id"], shortcode,
+                        post.get("url") or f"https://www.instagram.com/p/{shortcode}/",
+                        post.get("type", "image"),
+                        post.get("displayUrl") or post.get("thumbnailUrl") or "",
+                        caption,
+                        post.get("likesCount") or post.get("likes") or 0,
+                        post.get("commentsCount") or post.get("comments") or 0,
+                        post.get("videoViewCount") or post.get("videoViews") or 0,
+                        timestamp,
+                    ])
+                    inserted += 1
+                except Exception:
+                    pass
+            db2.commit()
+            db2.close()
+            analysis_status = {"running": False, "stage": f"Done — {inserted} posts saved.", "pct": 100, "error": ""}
+        except Exception as e:
+            analysis_status = {"running": False, "stage": "", "pct": 0, "error": str(e)}
+
+    threading.Thread(target=run_fetch, daemon=True).start()
+    return jsonify({"ok": True})
+
+
+@app.route("/api/analysis/status")
+@login_required
+def api_analysis_status():
+    return jsonify(analysis_status)
+
+
+@app.route("/api/analysis")
+@login_required
+def api_analysis():
+    try:
+        min_rating = float(request.args.get("min_rating", 4))
+        sort_col   = request.args.get("sort", "video_views")
+        days       = int(request.args.get("days", 180))
+
+        if sort_col not in ("video_views", "likes", "comments"):
+            sort_col = "video_views"
+
+        db = get_db()
+
+        # Date filter
+        date_filter = ""
+        if days > 0:
+            date_filter = f"AND po.post_timestamp >= datetime('now', '-{days} days')"
+
+        rows = db.execute(f"""
+            SELECT p.username, p.full_name, p.followers, p.profile_url,
+                   AVG(r.rating) as avg_rating,
+                   po.shortcode, po.url, po.type, po.thumbnail, po.caption,
+                   po.likes, po.comments, po.video_views, po.post_timestamp
+            FROM prospects p
+            JOIN ratings r ON r.prospect_id = p.id
+            JOIN posts po ON po.prospect_id = p.id
+            WHERE r.rating >= ?
+              AND (p.excluded IS NULL OR p.excluded = '')
+              {date_filter}
+            GROUP BY p.username, po.shortcode
+            HAVING avg_rating >= ?
+            ORDER BY po.{sort_col} DESC
+        """, [min_rating, min_rating]).fetchall()
+
+        # Group by account
+        accounts = {}
+        for row in rows:
+            u = row["username"]
+            if u not in accounts:
+                accounts[u] = {
+                    "username": u,
+                    "full_name": row["full_name"] or "",
+                    "followers": row["followers"] or 0,
+                    "profile_url": row["profile_url"] or "",
+                    "avg_rating": round(float(row["avg_rating"] or 0), 1),
+                    "posts": [],
+                    "top_metric": 0,
+                }
+            post = {
+                "shortcode": row["shortcode"],
+                "url": row["url"],
+                "type": row["type"],
+                "thumbnail": row["thumbnail"],
+                "caption": row["caption"],
+                "likes": row["likes"] or 0,
+                "comments": row["comments"] or 0,
+                "video_views": row["video_views"] or 0,
+                "post_timestamp": row["post_timestamp"],
+            }
+            accounts[u]["posts"].append(post)
+            metric = post[sort_col]
+            if metric > accounts[u]["top_metric"]:
+                accounts[u]["top_metric"] = metric
+
+        # Sort accounts by their best post's metric, limit posts per account to 6
+        result = sorted(accounts.values(), key=lambda x: x["top_metric"], reverse=True)
+        for acc in result:
+            acc["posts"] = acc["posts"][:6]
+            del acc["top_metric"]
+
+        return jsonify(result)
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
 
 CONFIG_PATH = os.path.join(os.path.dirname(__file__), "config.yaml")
 
@@ -811,6 +1021,15 @@ tr:hover td{background:#fafafa}
             background:white;font-size:12px;cursor:pointer;color:#555}
 .filter-btn.active{background:#111;color:white;border-color:#111}
 
+.analysis-filter-btn{padding:6px 14px;border:1.5px solid #e0e0e0;border-radius:20px;background:white;font-size:12px;font-weight:600;color:#888;cursor:pointer;transition:all .15s}
+.analysis-filter-btn.active{background:#111;color:white;border-color:#111}
+.post-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px;margin-top:12px;margin-bottom:28px}
+.post-card{border-radius:10px;overflow:hidden;background:#f5f5f5;text-decoration:none;display:block}
+.post-card img{width:100%;aspect-ratio:1;object-fit:cover;display:block}
+.post-meta{padding:6px 8px;font-size:11px;color:#555;display:flex;gap:8px}
+.account-section{margin-bottom:32px;padding-bottom:24px;border-bottom:1px solid #f0f0f0}
+.account-section:last-child{border-bottom:none}
+
 /* ── SETTINGS TAB ─────────────────────────────────────────── */
 .settings-section{background:white;border-radius:12px;padding:24px;margin-bottom:16px;
                   box-shadow:0 2px 8px rgba(0,0,0,.06)}
@@ -840,6 +1059,7 @@ tr:hover td{background:#fafafa}
   <button class="tab-btn {% if tab=='discover' %}active{% endif %}" onclick="showTab('discover')">Discover</button>
   <button class="tab-btn {% if tab=='reviewed' %}active{% endif %}" onclick="showTab('reviewed')">Reviewed</button>
   <button class="tab-btn {% if tab=='settings' %}active{% endif %}" onclick="showTab('settings')">Settings</button>
+  <button class="tab-btn {% if tab=='analysis' %}active{% endif %}" onclick="showTab('analysis')">Analysis</button>
   <div class="spacer"></div>
   <span class="user-badge">{{ user.name or user.email }}</span>
   <a class="logout-btn" href="/logout">Sign out</a>
@@ -1026,6 +1246,40 @@ tr:hover td{background:#fafafa}
   </div>
 </div>
 
+<div id="analysis" style="display:none;padding:80px 24px 40px;max-width:960px;margin:0 auto">
+  <h2 style="font-size:20px;font-weight:700;margin-bottom:6px">Content Analysis</h2>
+  <p style="font-size:13px;color:#888;margin-bottom:20px">Top posts from your highest-rated creators.</p>
+  <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:24px">
+    <div style="display:flex;gap:4px">
+      <button class="analysis-filter-btn active" onclick="setAnalysisFilter('min_rating',4,this)">4+ Stars</button>
+      <button class="analysis-filter-btn" onclick="setAnalysisFilter('min_rating',5,this)">5 Stars Only</button>
+    </div>
+    <div style="display:flex;gap:4px">
+      <button class="analysis-filter-btn active" onclick="setAnalysisFilter('sort','video_views',this)">Most Views</button>
+      <button class="analysis-filter-btn" onclick="setAnalysisFilter('sort','likes',this)">Most Likes</button>
+      <button class="analysis-filter-btn" onclick="setAnalysisFilter('sort','comments',this)">Most Comments</button>
+    </div>
+    <div style="display:flex;gap:4px">
+      <button class="analysis-filter-btn" onclick="setAnalysisFilter('days',30,this)">1 Month</button>
+      <button class="analysis-filter-btn active" onclick="setAnalysisFilter('days',180,this)">6 Months</button>
+      <button class="analysis-filter-btn" onclick="setAnalysisFilter('days',365,this)">1 Year</button>
+      <button class="analysis-filter-btn" onclick="setAnalysisFilter('days',0,this)">All Time</button>
+    </div>
+    <button id="fetch-posts-btn" onclick="fetchPosts()"
+      style="margin-left:auto;padding:9px 18px;background:#111;color:white;border:none;
+             border-radius:8px;font-size:13px;font-weight:600;cursor:pointer">
+      🔄 Fetch Latest Content
+    </button>
+  </div>
+  <div id="analysis-progress" style="display:none;margin-bottom:20px">
+    <div style="background:#f0f0f0;border-radius:99px;height:8px;overflow:hidden;margin-bottom:6px">
+      <div id="analysis-bar" style="height:100%;width:0%;background:#111;border-radius:99px;transition:width .5s ease"></div>
+    </div>
+    <div id="analysis-stage" style="font-size:12px;color:#888">Fetching posts…</div>
+  </div>
+  <div id="analysis-results"></div>
+</div>
+
 <script>
 // ── State ──────────────────────────────────────────────────
 let allProspects = [];
@@ -1038,14 +1292,15 @@ let filterMin = 1, filterMax = 5;
 
 // ── Tab switching ──────────────────────────────────────────
 function showTab(tab) {
-  ['discover','reviewed','settings'].forEach(t =>
+  ['discover','reviewed','settings','analysis'].forEach(t =>
     document.getElementById(t).style.display = 'none');
   document.getElementById(tab).style.display = tab==='discover' ? 'flex' : 'block';
   document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
-  const idx = ['discover','reviewed','settings'].indexOf(tab);
+  const idx = ['discover','reviewed','settings','analysis'].indexOf(tab);
   document.querySelectorAll('.tab-btn')[idx].classList.add('active');
   if (tab==='reviewed') loadReviewed();
   if (tab==='settings') loadSettings();
+  if (tab==='analysis') loadAnalysis();
   history.replaceState(null,'','/?tab='+tab);
 }
 
@@ -1642,6 +1897,89 @@ function unhoverStars(el, current) {
   [...el.parentElement.children].forEach((s,i)=>{
     s.textContent=i<current?'★':'☆'; s.style.color=i<current?'#f59e0b':'#ddd';
   });
+}
+
+// ── Analysis ───────────────────────────────────────────────
+let analysisFilters = {min_rating: 4, sort: 'video_views', days: 180};
+let analysisPollTimer = null;
+
+function setAnalysisFilter(key, value, btn) {
+  analysisFilters[key] = value;
+  btn.closest('div').querySelectorAll('.analysis-filter-btn').forEach(b => b.classList.remove('active'));
+  btn.classList.add('active');
+  loadAnalysis();
+}
+
+async function loadAnalysis() {
+  const {min_rating, sort, days} = analysisFilters;
+  const res = await fetch('/api/analysis?min_rating=' + min_rating + '&sort=' + sort + '&days=' + days);
+  const data = await res.json();
+  const container = document.getElementById('analysis-results');
+  if (!container) return;
+  if (data.error || !data.length) {
+    container.innerHTML = '<p style="color:#888;font-size:14px;padding:20px 0">No posts yet — click "Fetch Latest Content" to pull posts from Instagram for your top-rated creators.</p>';
+    return;
+  }
+  container.innerHTML = data.map(account => {
+    const posts = account.posts.map(p => {
+      const metric = analysisFilters.sort === 'video_views' ? p.video_views :
+                     analysisFilters.sort === 'likes' ? p.likes : p.comments;
+      const icon = analysisFilters.sort === 'video_views' ? '👁' :
+                   analysisFilters.sort === 'likes' ? '❤️' : '💬';
+      const date = p.post_timestamp ? new Date(p.post_timestamp).toLocaleDateString('en-US',{month:'short',year:'2-digit'}) : '';
+      return '<a class="post-card" href="' + p.url + '" target="_blank">' +
+        (p.thumbnail ? '<img src="' + p.thumbnail + '" loading="lazy">' : '<div style="aspect-ratio:1;background:#eee"></div>') +
+        '<div class="post-meta"><span>' + icon + ' ' + fmtNum(metric) + '</span><span style="color:#bbb">' + date + '</span></div>' +
+        '</a>';
+    }).join('');
+    return '<div class="account-section">' +
+      '<div style="display:flex;align-items:center;gap:10px;margin-bottom:10px">' +
+      '<a href="' + account.profile_url + '" target="_blank" style="font-size:15px;font-weight:700;color:#111;text-decoration:none">' + (account.full_name || account.username) + '</a>' +
+      '<span style="font-size:12px;color:#aaa">@' + account.username + '</span>' +
+      '<span style="font-size:12px;color:#aaa">' + fmtNum(account.followers) + ' followers</span>' +
+      '<span style="font-size:12px">★ ' + account.avg_rating + '</span>' +
+      '</div>' +
+      '<div class="post-grid">' + posts + '</div>' +
+      '</div>';
+  }).join('');
+}
+
+function fmtNum(n) {
+  if (!n || n === 0) return '0';
+  if (n >= 1000000) return (n/1000000).toFixed(1) + 'M';
+  if (n >= 1000) return (n/1000).toFixed(1) + 'K';
+  return String(n);
+}
+
+async function fetchPosts() {
+  const btn = document.getElementById('fetch-posts-btn');
+  btn.disabled = true; btn.textContent = 'Fetching…';
+  document.getElementById('analysis-progress').style.display = 'block';
+  const res = await fetch('/api/analysis/fetch', {method:'POST'});
+  const data = await res.json();
+  if (data.ok) {
+    pollAnalysisStatus();
+  } else {
+    btn.disabled = false; btn.textContent = '🔄 Fetch Latest Content';
+    document.getElementById('analysis-stage').textContent = 'Error: ' + (data.error || 'Could not start');
+  }
+}
+
+function pollAnalysisStatus() {
+  if (analysisPollTimer) clearInterval(analysisPollTimer);
+  analysisPollTimer = setInterval(async () => {
+    const s = await (await fetch('/api/analysis/status')).json();
+    document.getElementById('analysis-bar').style.width = s.pct + '%';
+    document.getElementById('analysis-stage').textContent = s.stage || 'Running…';
+    if (!s.running) {
+      clearInterval(analysisPollTimer);
+      analysisPollTimer = null;
+      const btn = document.getElementById('fetch-posts-btn');
+      btn.disabled = false; btn.textContent = '🔄 Fetch Latest Content';
+      if (!s.error) { document.getElementById('analysis-progress').style.display='none'; loadAnalysis(); }
+      else { document.getElementById('analysis-stage').textContent = '❌ ' + s.error; }
+    }
+  }, 2000);
 }
 
 // ── Init ───────────────────────────────────────────────────
