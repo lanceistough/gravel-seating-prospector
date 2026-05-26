@@ -1943,24 +1943,30 @@ async function loadAnalysis() {
   }
   container.innerHTML = data.map(account => {
     const posts = account.posts.map(p => {
-      const metric = analysisFilters.sort === 'video_views' ? p.video_views :
-                     analysisFilters.sort === 'likes' ? p.likes : p.comments;
-      const icon = analysisFilters.sort === 'video_views' ? '👁' :
-                   analysisFilters.sort === 'likes' ? '❤️' : '💬';
-      const date = p.post_timestamp ? new Date(p.post_timestamp).toLocaleDateString('en-US',{month:'short',year:'2-digit'}) : '';
-      return '<a class="post-card" href="' + p.url + '" target="_blank">' +
-        (p.thumbnail ? '<img src="' + p.thumbnail + '" loading="lazy">' : '<div style="aspect-ratio:1;background:#eee"></div>') +
-        '<div class="post-meta"><span>' + icon + ' ' + fmtNum(metric) + '</span><span style="color:#bbb">' + date + '</span></div>' +
+      const views    = p.video_views ? '👁 ' + fmtNum(p.video_views) : '';
+      const likes    = p.likes    ? '❤️ ' + fmtNum(p.likes)    : '';
+      const comments = p.comments ? '💬 ' + fmtNum(p.comments) : '';
+      const date = p.post_timestamp ? new Date(p.post_timestamp).toLocaleDateString('en-US',{month:'short',day:'numeric',year:'numeric'}) : '';
+      const metrics = [views, likes, comments].filter(Boolean).join('  ·  ');
+      return '<a href="' + p.url + '" target="_blank" style="display:flex;align-items:center;justify-content:space-between;' +
+        'padding:10px 14px;border-radius:8px;text-decoration:none;color:#111;background:#fff;' +
+        'border:1px solid #eee;transition:background .15s" ' +
+        'onmouseover="this.style.background=\'#f9f9f9\'" onmouseout="this.style.background=\'#fff\'">' +
+        '<span style="font-size:13px;color:#555;flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-right:16px">' +
+          (p.caption || 'View post →') +
+        '</span>' +
+        '<span style="font-size:12px;color:#888;white-space:nowrap;margin-right:16px">' + metrics + '</span>' +
+        '<span style="font-size:11px;color:#bbb;white-space:nowrap">' + date + '</span>' +
         '</a>';
     }).join('');
-    return '<div class="account-section">' +
-      '<div style="display:flex;align-items:center;gap:10px;margin-bottom:10px">' +
+    return '<div style="margin-bottom:28px">' +
+      '<div style="display:flex;align-items:center;gap:10px;margin-bottom:8px;padding-bottom:8px;border-bottom:1px solid #eee">' +
       '<a href="' + account.profile_url + '" target="_blank" style="font-size:15px;font-weight:700;color:#111;text-decoration:none">' + (account.full_name || account.username) + '</a>' +
       '<span style="font-size:12px;color:#aaa">@' + account.username + '</span>' +
       '<span style="font-size:12px;color:#aaa">' + fmtNum(account.followers) + ' followers</span>' +
-      '<span style="font-size:12px">★ ' + account.avg_rating + '</span>' +
+      '<span style="font-size:12px;color:#f59e0b">★ ' + account.avg_rating + '</span>' +
       '</div>' +
-      '<div class="post-grid">' + posts + '</div>' +
+      '<div style="display:flex;flex-direction:column;gap:6px">' + posts + '</div>' +
       '</div>';
   }).join('');
 }
