@@ -368,7 +368,18 @@ def api_exclude():
     return jsonify({"ok": True})
 
 scrape_status = {"running": False, "stage": "", "pct": 0, "error": ""}
-analysis_status = {"running": False, "stage": "", "pct": 0, "error": ""}
+
+ANALYSIS_STATUS_PATH = os.path.join(os.path.dirname(__file__), "data", "analysis_status.json")
+
+def _read_analysis_status():
+    try:
+        return json.loads(Path(ANALYSIS_STATUS_PATH).read_text())
+    except Exception:
+        return {"running": False, "stage": "", "pct": 0, "error": ""}
+
+def _write_analysis_status(d):
+    Path(os.path.dirname(ANALYSIS_STATUS_PATH)).mkdir(exist_ok=True)
+    Path(ANALYSIS_STATUS_PATH).write_text(json.dumps(d))
 
 @app.route("/api/scrape", methods=["POST"])
 @login_required
@@ -407,8 +418,7 @@ def api_scrape_status():
 @app.route("/api/analysis/fetch", methods=["POST"])
 @login_required
 def api_analysis_fetch():
-    global analysis_status
-    if analysis_status["running"]:
+    if _read_analysis_status()["running"]:
         return jsonify({"ok": False, "error": "Already running"})
 
     db = get_db()
@@ -428,7 +438,6 @@ def api_analysis_fetch():
     # Use same token loading as scrape.py
     apify_token = os.environ.get("APIFY_API_TOKEN")
     if not apify_token:
-        # Fallback: scan all env vars for any apify key
         for key, val in os.environ.items():
             if "apify" in key.lower() and val and len(val) > 10:
                 apify_token = val
@@ -437,46 +446,52 @@ def api_analysis_fetch():
         return jsonify({"ok": False, "error": "Apify API key not found. Add APIFY_API_TOKEN in Railway Variables."})
 
     def run_fetch():
-        global analysis_status
-        analysis_status = {"running": True, "stage": f"Fetching posts for {len(usernames)} creators…", "pct": 5, "error": ""}
+        _write_analysis_status({"running": True, "stage": f"Fetching posts for {len(usernames)} creators…", "pct": 5, "error": ""})
         try:
             from apify_client import ApifyClient
             client = ApifyClient(apify_token)
 
-            # Batch into groups of 20 to avoid huge single runs
             batch_size = 20
             all_posts = []
             for i in range(0, len(usernames), batch_size):
                 batch = usernames[i:i+batch_size]
                 pct = 5 + int((i / len(usernames)) * 85)
-                analysis_status["stage"] = f"Scraping batch {i//batch_size + 1}… ({i+len(batch)}/{len(usernames)} accounts)"
-                analysis_status["pct"] = pct
+                _write_analysis_status({"running": True, "stage": f"Scraping batch {i//batch_size + 1}… ({i+len(batch)}/{len(usernames)} accounts)", "pct": pct, "error": ""})
+                profile_urls = [f"https://www.instagram.com/{u}/" for u in batch]
                 run = client.actor("apify/instagram-scraper").call(run_input={
-                    "usernames": batch,
+                    "directUrls": profile_urls,
                     "resultsType": "posts",
                     "resultsLimit": 30,
                 })
                 for item in client.dataset(run["defaultDatasetId"]).iterate_items():
                     all_posts.append(item)
 
-            analysis_status["stage"] = "Saving posts to database…"
-            analysis_status["pct"] = 92
+            _write_analysis_status({"running": True, "stage": "Saving posts to database…", "pct": 92, "error": ""})
 
             db2 = sqlite3.connect(DB_PATH, timeout=15)
             db2.row_factory = sqlite3.Row
             inserted = 0
+            skipped_no_prospect = 0
             for post in all_posts:
-                username = post.get("ownerUsername") or post.get("username", "")
+                username = (post.get("ownerUsername") or post.get("username", "")).lower().strip()
                 if not username:
                     continue
                 prospect = db2.execute("SELECT id FROM prospects WHERE username=?", [username]).fetchone()
                 if not prospect:
+                    skipped_no_prospect += 1
                     continue
                 shortcode = post.get("shortCode") or post.get("id", "")
                 if not shortcode:
                     continue
                 caption = (post.get("caption") or post.get("alt") or "")[:300]
-                timestamp = post.get("timestamp") or post.get("takenAtTimestamp")
+                raw_ts = post.get("timestamp") or post.get("takenAtTimestamp")
+                if isinstance(raw_ts, (int, float)) and raw_ts > 0:
+                    from datetime import datetime as _dt
+                    timestamp = _dt.utcfromtimestamp(raw_ts).strftime('%Y-%m-%d %H:%M:%S')
+                elif isinstance(raw_ts, str) and raw_ts:
+                    timestamp = raw_ts[:19].replace('T', ' ')
+                else:
+                    timestamp = None
                 try:
                     db2.execute("""
                         INSERT INTO posts (prospect_id, shortcode, url, type, thumbnail,
@@ -501,9 +516,12 @@ def api_analysis_fetch():
                     pass
             db2.commit()
             db2.close()
-            analysis_status = {"running": False, "stage": f"Done — {inserted} posts saved.", "pct": 100, "error": ""}
+            detail = f"{len(all_posts)} scraped, {inserted} saved"
+            if skipped_no_prospect:
+                detail += f", {skipped_no_prospect} unmatched"
+            _write_analysis_status({"running": False, "stage": f"Done — {detail}.", "pct": 100, "error": ""})
         except Exception as e:
-            analysis_status = {"running": False, "stage": "", "pct": 0, "error": str(e)}
+            _write_analysis_status({"running": False, "stage": "", "pct": 0, "error": str(e)})
 
     threading.Thread(target=run_fetch, daemon=True).start()
     return jsonify({"ok": True})
@@ -512,7 +530,7 @@ def api_analysis_fetch():
 @app.route("/api/analysis/status")
 @login_required
 def api_analysis_status():
-    return jsonify(analysis_status)
+    return jsonify(_read_analysis_status())
 
 
 @app.route("/api/analysis")
@@ -528,10 +546,10 @@ def api_analysis():
 
         db = get_db()
 
-        # Date filter
+        # Date filter — include posts with NULL timestamps (no date info)
         date_filter = ""
         if days > 0:
-            date_filter = f"AND po.post_timestamp >= datetime('now', '-{days} days')"
+            date_filter = f"AND (po.post_timestamp IS NULL OR po.post_timestamp >= datetime('now', '-{days} days'))"
 
         rows = db.execute(f"""
             SELECT p.username, p.full_name, p.followers, p.profile_url,
@@ -585,7 +603,12 @@ def api_analysis():
             acc["posts"] = acc["posts"][:6]
             del acc["top_metric"]
 
-        return jsonify(result)
+        # Always include total_posts count for debugging empty-state message
+        total_posts = db.execute("SELECT COUNT(*) FROM posts").fetchone()[0]
+        if result:
+            return jsonify(result)
+        else:
+            return jsonify({"error": None, "total_posts": total_posts, "length": 0})
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
@@ -1263,6 +1286,7 @@ tr:hover td{background:#fafafa}
       🔄 Fetch Latest Content
     </button>
   </div>
+  <div id="analysis-error" style="display:none;background:#fee2e2;border:1px solid #fca5a5;border-radius:8px;padding:12px 16px;margin-bottom:16px;font-size:13px;color:#dc2626;font-weight:500"></div>
   <div id="analysis-progress" style="display:none;margin-bottom:20px">
     <div style="background:#f0f0f0;border-radius:99px;height:8px;overflow:hidden;margin-bottom:6px">
       <div id="analysis-bar" style="height:100%;width:0%;background:#111;border-radius:99px;transition:width .5s ease"></div>
@@ -1908,8 +1932,13 @@ async function loadAnalysis() {
   const data = await res.json();
   const container = document.getElementById('analysis-results');
   if (!container) return;
-  if (data.error || !data.length) {
-    container.innerHTML = '<p style="color:#888;font-size:14px;padding:20px 0">No posts yet — click "Fetch Latest Content" to pull posts from Instagram for your top-rated creators.</p>';
+  const isEmpty = Array.isArray(data) ? data.length === 0 : (!data.length);
+  if (isEmpty || data.error) {
+    const totalPosts = data.total_posts || 0;
+    const msg = totalPosts > 0
+      ? 'No posts match the current filters — try "All Time" or a lower star rating. (' + totalPosts + ' posts in database)'
+      : 'No posts yet — click "Fetch Latest Content" to pull posts from Instagram for your top-rated creators.';
+    container.innerHTML = '<p style="color:#888;font-size:14px;padding:20px 0">' + msg + '</p>';
     return;
   }
   container.innerHTML = data.map(account => {
@@ -1947,7 +1976,9 @@ async function fetchPosts() {
   const btn = document.getElementById('fetch-posts-btn');
   const progress = document.getElementById('analysis-progress');
   const stage = document.getElementById('analysis-stage');
+  const errBanner = document.getElementById('analysis-error');
   if (!btn) return;
+  errBanner.style.display = 'none';
   btn.disabled = true; btn.textContent = '⏳ Starting…';
   progress.style.display = 'block';
   stage.style.color = '#888';
@@ -1959,13 +1990,15 @@ async function fetchPosts() {
       pollAnalysisStatus();
     } else {
       btn.disabled = false; btn.textContent = '🔄 Fetch Latest Content';
-      stage.style.color = '#dc2626';
-      stage.textContent = '❌ ' + (data.error || 'Could not start');
+      progress.style.display = 'none';
+      errBanner.textContent = '❌ ' + (data.error || 'Could not start');
+      errBanner.style.display = 'block';
     }
   } catch(e) {
     btn.disabled = false; btn.textContent = '🔄 Fetch Latest Content';
-    stage.style.color = '#dc2626';
-    stage.textContent = '❌ Network error: ' + e.message;
+    progress.style.display = 'none';
+    errBanner.textContent = '❌ Network error: ' + e.message;
+    errBanner.style.display = 'block';
   }
 }
 
@@ -1980,8 +2013,18 @@ function pollAnalysisStatus() {
       analysisPollTimer = null;
       const btn = document.getElementById('fetch-posts-btn');
       btn.disabled = false; btn.textContent = '🔄 Fetch Latest Content';
-      if (!s.error) { document.getElementById('analysis-progress').style.display='none'; loadAnalysis(); }
-      else { document.getElementById('analysis-stage').textContent = '❌ ' + s.error; }
+      if (!s.error) {
+        document.getElementById('analysis-stage').textContent = s.stage;
+        document.getElementById('analysis-stage').style.color = '#16a34a';
+        loadAnalysis();
+        setTimeout(() => { document.getElementById('analysis-progress').style.display='none'; }, 4000);
+      }
+      else {
+        document.getElementById('analysis-progress').style.display='none';
+        const eb = document.getElementById('analysis-error');
+        eb.textContent = '❌ ' + s.error;
+        eb.style.display = 'block';
+      }
     }
   }, 2000);
 }
