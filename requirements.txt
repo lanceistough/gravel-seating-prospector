@@ -1,6 +1,7 @@
 flask==3.0.3
 gunicorn==22.0.0
-apify-client==1.8.0
+apify-client==1.7.1
+apify-shared>=1.1.0
 scikit-learn>=1.4.0
 pyyaml==6.0.1
 gspread==6.1.2
