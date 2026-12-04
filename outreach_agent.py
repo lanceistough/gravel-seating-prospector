@@ -56,6 +56,7 @@ DEFAULT_PLAYBOOK = {
         "shipped": "your ultrapak is on the way! hope it earns a spot in the pack. let me know what you think once it lands",
         "thank_you": "just saw your post with the blanket, thank you so much! really means a lot to a small team like ours",
     },
+    "auto_draft": False,   # off = you write DMs yourself; the agent only drafts when asked
     "min_rating": 4,
     "nudge_days": 5,
     "max_followups": 2,
@@ -114,6 +115,8 @@ def save_playbook(db, data):
         for stage in STAGES:
             if stage in data["scripts"]:
                 pb["scripts"][stage] = str(data["scripts"][stage])[:4000]
+    if "auto_draft" in data:
+        pb["auto_draft"] = bool(data["auto_draft"])
     for k, lo, hi in (("min_rating", 1, 5), ("nudge_days", 1, 60), ("max_followups", 0, 5)):
         if k in data:
             try:
@@ -217,6 +220,7 @@ def build_queue(db):
                               WHERE prospect_id=? AND stage=? AND status='draft'
                               ORDER BY id DESC LIMIT 1""", [p["id"], stage]).fetchone()
             item.update(stage=stage, stage_label=STAGES[stage]["label"],
+                        script=pb["scripts"].get(stage, ""),
                         draft=dict(d) if d else None)
             ready.append(item)
         elif reason:
@@ -225,6 +229,7 @@ def build_queue(db):
     ready.sort(key=lambda x: (STAGE_ORDER.index(x["stage"]), -x["avg_rating"], -x["followers"]))
     waiting.sort(key=lambda x: -x["avg_rating"])
     return {"ready": ready, "waiting": waiting, "min_rating": pb["min_rating"],
+            "auto_draft": bool(pb.get("auto_draft")),
             "agent_ready": bool(os.environ.get("ANTHROPIC_API_KEY"))}
 
 
@@ -385,11 +390,34 @@ def draft_for(db, username=None, prospect_id=None, guidance="", user_id=None, on
     return {"id": msg_id, "stage": stage, "stage_label": STAGES[stage]["label"], "draft": text}
 
 
+def start_manual(db, username, user_id=None):
+    """You're writing this one yourself: make (or reuse) a message slot for the
+    creator's next step without calling Claude."""
+    prospect, pb = load_prospect(db, username=username)
+    if not prospect:
+        raise AgentError("Creator not found or not rated yet.")
+    stage, reason = next_stage(prospect["outreach_status"], _sent_messages(db, prospect["id"]),
+                               prospect["meta_updated_at"], pb)
+    if not stage:
+        raise AgentError(f"Nothing to send right now ({reason or 'no next step for this status'}).")
+    existing = db.execute("""SELECT id FROM outreach_messages WHERE prospect_id=? AND stage=?
+                             AND status='draft' ORDER BY id DESC LIMIT 1""",
+                          [prospect["id"], stage]).fetchone()
+    if existing:
+        return {"id": existing["id"], "stage": stage}
+    cur = db.execute("""INSERT INTO outreach_messages (prospect_id, stage, draft, created_by)
+                        VALUES (?,?,'',?)""", [prospect["id"], stage, user_id])
+    db.commit()
+    return {"id": cur.lastrowid, "stage": stage}
+
+
 def mark_sent(db, msg_id, final_text, user_id):
     m = db.execute("SELECT * FROM outreach_messages WHERE id=? AND status='draft'", [msg_id]).fetchone()
     if not m:
         raise AgentError("Draft not found (maybe already sent).")
     final_text = (final_text or m["draft"] or "").strip()
+    if not final_text:
+        raise AgentError("Write the message first.")
     db.execute("""UPDATE outreach_messages SET status='sent', final_text=?, sent_by=?, sent_at=?
                   WHERE id=?""", [final_text, user_id, utcnow(), msg_id])
     new_status = STAGES.get(m["stage"], {}).get("after_sent_status")
@@ -421,6 +449,8 @@ def auto_draft_async(db_path, prospect_id):
         db.row_factory = sqlite3.Row
         try:
             prospect, pb = load_prospect(db, prospect_id=prospect_id)
+            if not pb.get("auto_draft"):
+                return
             if not prospect or prospect["avg_rating"] is None or prospect["avg_rating"] < pb["min_rating"]:
                 return
             draft_for(db, prospect_id=prospect_id, only_if_missing=True)

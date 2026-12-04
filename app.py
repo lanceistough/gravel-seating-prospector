@@ -815,6 +815,15 @@ def api_outreach_draft():
     except oa.AgentError as e:
         return jsonify({"ok": False, "error": str(e)}), 400
 
+@app.route("/api/outreach/manual", methods=["POST"])
+@login_required
+def api_outreach_manual():
+    try:
+        return jsonify({"ok": True, **oa.start_manual(get_db(), (request.json or {}).get("username"),
+                                                       session["user_id"])})
+    except oa.AgentError as e:
+        return jsonify({"ok": False, "error": str(e)}), 400
+
 @app.route("/api/outreach/sent", methods=["POST"])
 @login_required
 def api_outreach_sent():
@@ -1289,6 +1298,9 @@ tr:hover td{background:#fafafa}
       <div><label>Days before follow-up</label><input id="pb-nudge_days" type="number" min="1" max="60"></div>
       <div><label>Max follow-ups</label><input id="pb-max_followups" type="number" min="0" max="5"></div>
     </div>
+    <label style="display:flex;align-items:center;gap:8px;text-transform:none;letter-spacing:0;font-size:13px;color:#444;margin-top:16px">
+      <input id="pb-auto_draft" type="checkbox" style="width:auto"> Agent drafts automatically (top 10, and after each high rating). Off = you write, it learns.
+    </label>
     <div class="o-actions" style="margin-top:16px">
       <button class="o-btn primary" onclick="savePlaybook()">Save playbook</button>
       <span id="pb-msg" class="o-meta"></span>
@@ -1491,9 +1503,9 @@ async function loadOutreach() {
     b.innerHTML = '<b>Agent not connected yet.</b> Add <code>ANTHROPIC_API_KEY</code> in Railway → your service → Variables, then refresh. You can still write your Playbook now.';
   } else b.style.display = 'none';
   document.getElementById('o-sub').textContent =
-    'Creators rated ★' + outreachData.min_rating + '+ by the team. The agent drafts each next message; you send it on Instagram.';
+    'Creators rated ★' + outreachData.min_rating + '+ by the team. Write each DM yourself or let the agent draft it; it learns from every message you send.';
   renderOutreach();
-  if (outreachData.agent_ready) {
+  if (outreachData.agent_ready && outreachData.auto_draft) {
     outreachData.ready.slice(0, AUTO_DRAFT_LIMIT).filter(i => !i.draft).forEach(i => queueDraft(i.username));
   }
 }
@@ -1518,18 +1530,21 @@ function renderOutreach() {
 function outreachCard(it, i) {
   const hist = (it.history || []).slice(0, 3).map(h =>
     '<div><span class="o-meta">' + escH((h.sent_at || '').slice(0, 10)) + ' · ' + escH(h.stage) + ':</span> ' + escH(h.final_text) + '</div>').join('');
+  const mine = it.draft && !it.draft.draft;
   const body = it.draft ?
-    '<textarea id="o-text-' + i + '">' + escH(it.draft.draft) + '</textarea>' +
+    '<textarea id="o-text-' + i + '" placeholder="' + escH(mine ? 'Write your DM to ' + (it.full_name || it.username) + '. Script hint: ' + (it.script || '') : '') + '">' + escH(it.draft.draft) + '</textarea>' +
     '<div class="o-actions">' +
       '<button class="o-btn primary" onclick="copyAndOpen(' + i + ')">📋 Copy &amp; open DM</button>' +
       '<button class="o-btn" onclick="markSent(' + i + ')">✓ Mark sent</button>' +
       '<input class="o-guidance" id="o-guid-' + i + '" placeholder="Tell the agent what to change…" onkeydown="if(event.key===' + "'Enter'" + ')regenDraft(' + i + ')">' +
       '<button class="o-btn" onclick="regenDraft(' + i + ')">↻ Redraft</button>' +
+      (mine ? '' : '<button class="o-btn" onclick="writeOwn(' + i + ')">✍️ Write my own instead</button>') +
       '<button class="o-btn" onclick="skipDraft(' + i + ')" title="Not now">Skip</button>' +
     '</div>' :
-    '<div class="o-drafting" id="o-drafting-' + i + '">' + (!outreachData.agent_ready ? 'Waiting for the agent to be connected.' :
-      outreachQueued.has(it.username) ? '✍️ Agent is drafting…' :
-      '<button class="o-btn" onclick="draftOne(' + i + ')">✍️ Draft message</button>') + '</div>';
+    '<div class="o-drafting" id="o-drafting-' + i + '">' + (outreachQueued.has(it.username) ? '🤖 Agent is drafting…' :
+      '<div class="o-actions" style="margin-top:0"><button class="o-btn primary" onclick="writeMyself(' + i + ')">✍️ Write it myself</button>' +
+      (outreachData.agent_ready ? '<button class="o-btn" onclick="draftOne(' + i + ')">🤖 Let the agent draft</button>' : '') +
+      '<span class="o-meta">' + escH(it.script ? 'Script: ' + it.script : '') + '</span></div>') + '</div>';
   return '<div class="o-card" id="o-card-' + i + '">' +
     '<div class="o-card-top"><span class="o-name">' + escH(it.full_name || it.username) + '</span>' +
     '<a class="t-handle" href="' + escH(it.profile_url || ('https://instagram.com/' + it.username)) + '" target="_blank">@' + escH(it.username) + '</a>' +
@@ -1538,6 +1553,24 @@ function outreachCard(it, i) {
     (it.notes ? '<div class="o-meta" style="margin-bottom:8px">📝 ' + escH(it.notes) + '</div>' : '') +
     (hist ? '<div class="o-history">' + hist + '</div>' : '') +
     body + '<div class="o-err" id="o-err-' + i + '"></div></div>';
+}
+
+async function writeMyself(i) {
+  const it = outreachData.ready[i];
+  const res = await fetch('/api/outreach/manual', {method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({username: it.username})});
+  const d = await res.json();
+  if (!d.ok) { document.getElementById('o-err-' + i).textContent = d.error; return; }
+  it.draft = {id: d.id, draft: ''};
+  document.getElementById('o-card-' + i).outerHTML = outreachCard(it, i);
+  document.getElementById('o-text-' + i).focus();
+}
+
+function writeOwn(i) {
+  const t = document.getElementById('o-text-' + i);
+  t.value = '';
+  t.placeholder = 'Write your own DM. Script hint: ' + (outreachData.ready[i].script || '');
+  t.focus();
 }
 
 function draftOne(i) {
@@ -1622,6 +1655,7 @@ async function togglePlaybook() {
   const pb = d.playbook;
   ['about','voice','sign_off','min_rating','nudge_days','max_followups'].forEach(k =>
     document.getElementById('pb-' + k).value = pb[k]);
+  document.getElementById('pb-auto_draft').checked = !!pb.auto_draft;
   document.getElementById('pb-scripts').innerHTML = d.stages.map(s =>
     '<label>Script · ' + escH(s.label) + '</label><textarea id="pb-script-' + s.key + '">' + escH(pb.scripts[s.key] || '') + '</textarea>').join('');
   document.getElementById('o-learned').textContent =
@@ -1633,6 +1667,7 @@ async function savePlaybook() {
   const body = {scripts: {}};
   ['about','voice','sign_off','min_rating','nudge_days','max_followups'].forEach(k =>
     body[k] = document.getElementById('pb-' + k).value);
+  body.auto_draft = document.getElementById('pb-auto_draft').checked;
   playbookStages.forEach(s => body.scripts[s.key] = document.getElementById('pb-script-' + s.key).value);
   const res = await fetch('/api/outreach/playbook', {method:'POST', headers:{'Content-Type':'application/json'},
     body: JSON.stringify(body)});
