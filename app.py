@@ -840,6 +840,46 @@ def api_outreach_skip():
     oa.skip(get_db(), (request.json or {}).get("id"))
     return jsonify({"ok": True})
 
+@app.route("/api/outreach/send_beeper", methods=["POST"])
+@login_required
+def api_outreach_send_beeper():
+    data = request.json or {}
+    try:
+        oa.queue_send(get_db(), data.get("id"), data.get("text", ""), session["user_id"])
+        return jsonify({"ok": True})
+    except oa.AgentError as e:
+        return jsonify({"ok": False, "error": str(e)}), 400
+
+@app.route("/api/outreach/unqueue", methods=["POST"])
+@login_required
+def api_outreach_unqueue():
+    oa.unqueue(get_db(), (request.json or {}).get("id"))
+    return jsonify({"ok": True})
+
+
+# ── Beeper sync (called by tools/beeper_sync.py on Lance's Mac) ───────────────
+
+def sync_auth(f):
+    @wraps(f)
+    def wrapped(*a, **kw):
+        secret = os.environ.get("SYNC_SECRET", "")
+        given = request.headers.get("Authorization", "").removeprefix("Bearer ").strip()
+        if len(secret) < 24 or not hmac.compare_digest(secret, given):
+            return jsonify({"error": "not found"}), 404
+        return f(*a, **kw)
+    return wrapped
+
+@app.route("/api/sync/state")
+@sync_auth
+def api_sync_state():
+    return jsonify(oa.sync_state(get_db()))
+
+@app.route("/api/sync/report", methods=["POST"])
+@sync_auth
+def api_sync_report():
+    return jsonify(oa.sync_report(get_db(), request.json or {}))
+
+
 @app.route("/api/outreach/playbook", methods=["GET", "POST"])
 @login_required
 def api_outreach_playbook():
@@ -1176,6 +1216,7 @@ tr:hover td{background:#fafafa}
 .o-history{font-size:12px;color:#777;margin-bottom:10px;border-left:3px solid #f0f0f0;padding-left:10px}
 .o-history div{margin-bottom:3px}
 .o-err{color:#dc2626;font-size:12px;margin-top:6px}
+.o-reply{background:#ecfdf5;border:1px solid #a7f3d0;color:#065f46;border-radius:8px;padding:8px 10px;font-size:13px;margin:6px 0 10px}
 .o-drafting{color:#999;font-size:13px;padding:14px 0}
 #o-playbook{display:none;background:white;border-radius:12px;box-shadow:0 2px 10px rgba(0,0,0,.06);padding:22px;margin-bottom:20px}
 #o-playbook label{display:block;font-size:12px;font-weight:600;color:#555;text-transform:uppercase;letter-spacing:.4px;margin:14px 0 5px}
@@ -1282,6 +1323,7 @@ tr:hover td{background:#fafafa}
       <button class="o-btn" onclick="loadOutreach()">↻ Refresh</button>
     </div>
   </div>
+  <div id="o-beeper" class="o-meta" style="margin:-8px 0 14px"></div>
   <div id="o-banner" class="o-banner" style="display:none"></div>
   <div id="o-playbook">
     <div style="font-size:15px;font-weight:700;margin-bottom:2px">Playbook</div>
@@ -1502,6 +1544,12 @@ async function loadOutreach() {
     b.style.display = 'block';
     b.innerHTML = '<b>Agent not connected yet.</b> Add <code>ANTHROPIC_API_KEY</code> in Railway → your service → Variables, then refresh. You can still write your Playbook now.';
   } else b.style.display = 'none';
+  const bp = outreachData.beeper || {};
+  document.getElementById('o-beeper').innerHTML = !bp.configured ? '' :
+    bp.online ? '🟢 Beeper connected · synced ' + (bp.minutes_ago < 1 ? 'just now' : bp.minutes_ago + ' min ago') +
+      (bp.error ? ' · <span style="color:#dc2626">' + escH(bp.error) + '</span>' : '') :
+    '⚪ Beeper helper offline' + (bp.last_seen ? ' (last sync ' + escH(bp.last_seen.slice(0, 16)) + ' UTC)' : '') +
+      '. Messages you send via Beeper wait until your Mac is on with Beeper open.';
   document.getElementById('o-sub').textContent =
     'Creators rated ★' + outreachData.min_rating + '+ by the team. Write each DM yourself or let the agent draft it; it learns from every message you send.';
   renderOutreach();
@@ -1523,7 +1571,9 @@ function renderOutreach() {
   document.getElementById('o-waiting').innerHTML = w.length ?
     '<div class="o-section-title">Waiting · ' + w.length + '</div><div class="o-card">' +
     w.map(it => '<div class="o-wait-row"><span><b>' + escH(it.full_name || it.username) + '</b> <span class="o-meta">@' +
-      escH(it.username) + ' · ' + escH(it.outreach_status) + '</span></span><span class="o-meta">' + escH(it.waiting) + '</span></div>').join('') +
+      escH(it.username) + ' · ' + escH(it.outreach_status) + '</span>' +
+      (it.reply ? '<div class="o-reply">💬 ' + escH(it.reply.text) + '</div>' : '') +
+      '</span><span class="o-meta">' + escH(it.waiting) + '</span></div>').join('') +
     '</div>' : '';
 }
 
@@ -1531,10 +1581,17 @@ function outreachCard(it, i) {
   const hist = (it.history || []).slice(0, 3).map(h =>
     '<div><span class="o-meta">' + escH((h.sent_at || '').slice(0, 10)) + ' · ' + escH(h.stage) + ':</span> ' + escH(h.final_text) + '</div>').join('');
   const mine = it.draft && !it.draft.draft;
-  const body = it.draft ?
+  const beeper = (outreachData.beeper || {}).configured;
+  const queued = it.draft && it.draft.status === 'queued';
+  const body = queued ?
+    '<textarea id="o-text-' + i + '" disabled>' + escH(it.draft.final_text) + '</textarea>' +
+    '<div class="o-actions"><span class="o-meta">⏳ Queued, sends from your Beeper on the next sync (about every 2 min).</span>' +
+      '<button class="o-btn" onclick="cancelSend(' + i + ')">Cancel</button></div>' :
+    it.draft ?
     '<textarea id="o-text-' + i + '" placeholder="' + escH(mine ? 'Write your DM to ' + (it.full_name || it.username) + '. Script hint: ' + (it.script || '') : '') + '">' + escH(it.draft.draft) + '</textarea>' +
     '<div class="o-actions">' +
-      '<button class="o-btn primary" onclick="copyAndOpen(' + i + ')">📋 Copy &amp; open DM</button>' +
+      (beeper ? '<button class="o-btn primary" onclick="sendBeeper(' + i + ')">📤 Send via Beeper</button>' : '') +
+      '<button class="o-btn' + (beeper ? '' : ' primary') + '" onclick="copyAndOpen(' + i + ')">📋 Copy &amp; open DM</button>' +
       '<button class="o-btn" onclick="markSent(' + i + ')">✓ Mark sent</button>' +
       '<input class="o-guidance" id="o-guid-' + i + '" placeholder="Tell the agent what to change…" onkeydown="if(event.key===' + "'Enter'" + ')regenDraft(' + i + ')">' +
       '<button class="o-btn" onclick="regenDraft(' + i + ')">↻ Redraft</button>' +
@@ -1552,7 +1609,28 @@ function outreachCard(it, i) {
     '<span class="o-meta">★ ' + it.avg_rating + ' · ' + fmt(it.followers) + ' followers' + (it.outreach_status ? ' · ' + escH(it.outreach_status) : '') + '</span></div>' +
     (it.notes ? '<div class="o-meta" style="margin-bottom:8px">📝 ' + escH(it.notes) + '</div>' : '') +
     (hist ? '<div class="o-history">' + hist + '</div>' : '') +
-    body + '<div class="o-err" id="o-err-' + i + '"></div></div>';
+    (it.reply ? '<div class="o-reply">💬 They replied: ' + escH(it.reply.text) + '</div>' : '') +
+    body + '<div class="o-err" id="o-err-' + i + '">' +
+    escH(it.draft && it.draft.send_error ? 'Beeper couldn\u2019t send this: ' + it.draft.send_error : '') + '</div></div>';
+}
+
+async function sendBeeper(i) {
+  const it = outreachData.ready[i];
+  const text = document.getElementById('o-text-' + i).value;
+  const res = await fetch('/api/outreach/send_beeper', {method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({id: it.draft.id, text})});
+  const d = await res.json();
+  if (!d.ok) { document.getElementById('o-err-' + i).textContent = d.error; return; }
+  it.draft.status = 'queued'; it.draft.final_text = text; it.draft.send_error = '';
+  document.getElementById('o-card-' + i).outerHTML = outreachCard(it, i);
+}
+
+async function cancelSend(i) {
+  const it = outreachData.ready[i];
+  await fetch('/api/outreach/unqueue', {method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({id: it.draft.id})});
+  it.draft.status = 'draft'; it.draft.draft = it.draft.final_text || it.draft.draft;
+  document.getElementById('o-card-' + i).outerHTML = outreachCard(it, i);
 }
 
 async function writeMyself(i) {

@@ -25,6 +25,8 @@ STAGES = {
     "address_nudge":   {"label": "Address reminder",         "after_sent_status": None},
     "shipped":         {"label": "Shipping check-in",        "after_sent_status": None},
     "thank_you":       {"label": "Thank-you after posting",  "after_sent_status": None},
+    # Messages you sent mid-conversation (imported from Beeper). Never suggested as a next step.
+    "conversation":    {"label": "Conversation reply",       "after_sent_status": None},
 }
 STAGE_ORDER = list(STAGES)
 
@@ -89,7 +91,21 @@ def init_outreach_tables(db):
             sent_at     TIMESTAMP
         );
         CREATE INDEX IF NOT EXISTS idx_outreach_prospect ON outreach_messages(prospect_id, status);
+        CREATE TABLE IF NOT EXISTS beeper_chats (
+            prospect_id       INTEGER PRIMARY KEY REFERENCES prospects(id),
+            chat_id           TEXT NOT NULL,
+            last_inbound_at   TEXT,
+            last_inbound_text TEXT DEFAULT '',
+            last_outbound_at  TEXT,
+            updated_at        TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
     """)
+    cols = [r[1] for r in db.execute("PRAGMA table_info(outreach_messages)").fetchall()]
+    for col in ("external_id", "source", "send_error"):
+        if col not in cols:
+            db.execute(f"ALTER TABLE outreach_messages ADD COLUMN {col} TEXT DEFAULT ''")
+    db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS idx_outreach_external
+                  ON outreach_messages(external_id) WHERE external_id IS NOT NULL AND external_id != ''""")
 
 
 def get_playbook(db):
@@ -141,8 +157,9 @@ def _days_since(ts):
     return (datetime.now(timezone.utc) - t).total_seconds() / 86400
 
 
-def next_stage(status, sent, meta_updated_at, pb):
-    """Return (stage, waiting_reason). sent = list of dicts of this creator's sent messages, newest first."""
+def next_stage(status, sent, meta_updated_at, pb, replied=False):
+    """Return (stage, waiting_reason). sent = list of dicts of this creator's sent messages, newest first.
+    replied = they've messaged since our last message (seen via Beeper): never nudge then."""
     s = (status or "").strip().lower()
     sent_stages = [m["stage"] for m in sent]
     last_sent_at = sent[0]["sent_at"] if sent else meta_updated_at
@@ -150,6 +167,8 @@ def next_stage(status, sent, meta_updated_at, pb):
     nudge_days = pb["nudge_days"]
 
     def due_nudge(stage, since_stage):
+        if replied:
+            return None, "they replied, read it in Instagram and update their status"
         # count nudges sent since we entered this status
         n = 0
         for st in sent_stages:
@@ -208,16 +227,19 @@ def build_queue(db):
     for r in rows:
         p = dict(r)
         sent = _sent_messages(db, p["id"])
-        stage, reason = next_stage(p["outreach_status"], sent, p["meta_updated_at"], pb)
+        reply = _reply_info(db, p["id"])
+        stage, reason = next_stage(p["outreach_status"], sent, p["meta_updated_at"], pb,
+                                   replied=bool(reply))
         item = {
             "username": p["username"], "full_name": p["full_name"] or "",
             "followers": p["followers"] or 0, "profile_url": p["profile_url"] or "",
             "avg_rating": round(p["avg_rating"], 1), "outreach_status": p["outreach_status"],
-            "notes": p["notes"], "history": sent[:5],
+            "notes": p["notes"], "history": sent[:5], "reply": reply,
         }
         if stage:
-            d = db.execute("""SELECT id, draft, guidance, created_at FROM outreach_messages
-                              WHERE prospect_id=? AND stage=? AND status='draft'
+            d = db.execute("""SELECT id, draft, guidance, created_at, status, final_text, send_error
+                              FROM outreach_messages
+                              WHERE prospect_id=? AND stage=? AND status IN ('draft','queued')
                               ORDER BY id DESC LIMIT 1""", [p["id"], stage]).fetchone()
             item.update(stage=stage, stage_label=STAGES[stage]["label"],
                         script=pb["scripts"].get(stage, ""),
@@ -229,7 +251,7 @@ def build_queue(db):
     ready.sort(key=lambda x: (STAGE_ORDER.index(x["stage"]), -x["avg_rating"], -x["followers"]))
     waiting.sort(key=lambda x: -x["avg_rating"])
     return {"ready": ready, "waiting": waiting, "min_rating": pb["min_rating"],
-            "auto_draft": bool(pb.get("auto_draft")),
+            "auto_draft": bool(pb.get("auto_draft")), "beeper": beeper_status(db),
             "agent_ready": bool(os.environ.get("ANTHROPIC_API_KEY"))}
 
 
@@ -372,7 +394,7 @@ def draft_for(db, username=None, prospect_id=None, guidance="", user_id=None, on
     if not stage:
         raise AgentError(f"Nothing to send right now ({reason or 'no next step for this status'}).")
     existing = db.execute("""SELECT id FROM outreach_messages WHERE prospect_id=? AND stage=?
-                             AND status='draft' ORDER BY id DESC LIMIT 1""",
+                             AND status IN ('draft','queued') ORDER BY id DESC LIMIT 1""",
                           [prospect["id"], stage]).fetchone()
     if existing and only_if_missing:
         return None
@@ -401,7 +423,7 @@ def start_manual(db, username, user_id=None):
     if not stage:
         raise AgentError(f"Nothing to send right now ({reason or 'no next step for this status'}).")
     existing = db.execute("""SELECT id FROM outreach_messages WHERE prospect_id=? AND stage=?
-                             AND status='draft' ORDER BY id DESC LIMIT 1""",
+                             AND status IN ('draft','queued') ORDER BY id DESC LIMIT 1""",
                           [prospect["id"], stage]).fetchone()
     if existing:
         return {"id": existing["id"], "stage": stage}
@@ -411,15 +433,17 @@ def start_manual(db, username, user_id=None):
     return {"id": cur.lastrowid, "stage": stage}
 
 
-def mark_sent(db, msg_id, final_text, user_id):
-    m = db.execute("SELECT * FROM outreach_messages WHERE id=? AND status='draft'", [msg_id]).fetchone()
+def mark_sent(db, msg_id, final_text, user_id, external_id=""):
+    m = db.execute("SELECT * FROM outreach_messages WHERE id=? AND status IN ('draft','queued')",
+                   [msg_id]).fetchone()
     if not m:
         raise AgentError("Draft not found (maybe already sent).")
-    final_text = (final_text or m["draft"] or "").strip()
+    final_text = (final_text or m["final_text"] or m["draft"] or "").strip()
     if not final_text:
         raise AgentError("Write the message first.")
-    db.execute("""UPDATE outreach_messages SET status='sent', final_text=?, sent_by=?, sent_at=?
-                  WHERE id=?""", [final_text, user_id, utcnow(), msg_id])
+    db.execute("""UPDATE outreach_messages SET status='sent', final_text=?, sent_by=?, sent_at=?,
+                  external_id=?, send_error='' WHERE id=?""",
+               [final_text, user_id, utcnow(), external_id or "", msg_id])
     new_status = STAGES.get(m["stage"], {}).get("after_sent_status")
     if new_status:
         db.execute("""INSERT INTO prospect_meta (prospect_id, outreach_status, updated_at)
@@ -432,8 +456,185 @@ def mark_sent(db, msg_id, final_text, user_id):
 
 
 def skip(db, msg_id):
-    db.execute("UPDATE outreach_messages SET status='skipped' WHERE id=? AND status='draft'", [msg_id])
+    db.execute("UPDATE outreach_messages SET status='skipped' WHERE id=? AND status IN ('draft','queued')",
+               [msg_id])
     db.commit()
+
+
+# ── Beeper: replies, queued sends, sync with the Mac helper ──────────────────
+
+BEEPER_ONLINE_MINUTES = 10
+
+
+def _reply_info(db, prospect_id):
+    row = db.execute("""SELECT last_inbound_at, last_inbound_text, last_outbound_at FROM beeper_chats
+                        WHERE prospect_id=?""", [prospect_id]).fetchone()
+    if not row or not row["last_inbound_at"]:
+        return None
+    last_sent = db.execute("""SELECT MAX(sent_at) FROM outreach_messages
+                              WHERE prospect_id=? AND status='sent'""", [prospect_id]).fetchone()[0]
+    last_out = max(x for x in (row["last_outbound_at"] or "", last_sent or ""))
+    if last_out and row["last_inbound_at"] <= last_out:
+        return None
+    return {"at": row["last_inbound_at"], "text": row["last_inbound_text"] or ""}
+
+
+def beeper_status(db):
+    row = db.execute("SELECT value FROM outreach_settings WHERE key='beeper_last_seen'").fetchone()
+    info = json.loads(row[0]) if row else {}
+    mins = _days_since(info.get("at")) if info.get("at") else None
+    mins = None if mins is None else mins * 1440
+    return {"configured": bool(os.environ.get("SYNC_SECRET")), "last_seen": info.get("at"),
+            "minutes_ago": None if mins is None else round(mins),
+            "online": mins is not None and mins <= BEEPER_ONLINE_MINUTES,
+            "error": info.get("error", "")}
+
+
+def queue_send(db, msg_id, text, user_id):
+    text = (text or "").strip()
+    if not text:
+        raise AgentError("Write the message first.")
+    if not os.environ.get("SYNC_SECRET"):
+        raise AgentError("Beeper sending isn't set up yet.")
+    n = db.execute("""UPDATE outreach_messages SET status='queued', final_text=?, sent_by=?, send_error=''
+                      WHERE id=? AND status IN ('draft','queued')""", [text, user_id, msg_id]).rowcount
+    db.commit()
+    if not n:
+        raise AgentError("Message not found (maybe already sent).")
+
+
+def unqueue(db, msg_id):
+    db.execute("UPDATE outreach_messages SET status='draft' WHERE id=? AND status='queued'", [msg_id])
+    db.commit()
+
+
+def _heartbeat(db, error=""):
+    db.execute("""INSERT INTO outreach_settings (key, value) VALUES ('beeper_last_seen', ?)
+                  ON CONFLICT(key) DO UPDATE SET value=excluded.value""",
+               [json.dumps({"at": utcnow(), "error": error[:300]})])
+
+
+def sync_state(db):
+    """What the Mac helper needs: creators to watch (with known chat IDs) and messages to send."""
+    pb = get_playbook(db)
+    rows = db.execute("""
+        SELECT p.id, p.username, b.chat_id
+        FROM prospects p
+        LEFT JOIN beeper_chats b ON b.prospect_id = p.id
+        WHERE (p.excluded IS NULL OR p.excluded = '') AND (
+              p.id IN (SELECT prospect_id FROM ratings WHERE rating > 0
+                       GROUP BY prospect_id HAVING AVG(rating) >= ?)
+           OR p.id IN (SELECT prospect_id FROM outreach_messages)
+           OR p.id IN (SELECT prospect_id FROM prospect_meta
+                       WHERE outreach_status NOT IN ('', 'Not Contacted')))
+    """, [pb["min_rating"]]).fetchall()
+    queued = db.execute("""
+        SELECT m.id, m.prospect_id, p.username, m.final_text AS text, b.chat_id
+        FROM outreach_messages m JOIN prospects p ON p.id = m.prospect_id
+        LEFT JOIN beeper_chats b ON b.prospect_id = m.prospect_id
+        WHERE m.status = 'queued' ORDER BY m.id
+    """).fetchall()
+    _heartbeat(db)
+    db.commit()
+    return {"creators": [dict(r) for r in rows], "queued": [dict(r) for r in queued]}
+
+
+def _ts(v):
+    return str(v or "")[:19].replace("T", " ")
+
+
+def sync_report(db, data):
+    """Results from the Mac helper: what it sent, what failed, and chat history it saw."""
+    out = {"sent": 0, "failed": 0, "imported": 0, "replies": 0}
+    for s_ in data.get("sent") or []:
+        m = db.execute("SELECT created_by, sent_by, prospect_id FROM outreach_messages WHERE id=?",
+                       [s_.get("id")]).fetchone()
+        if not m:
+            continue
+        try:
+            mark_sent(db, s_["id"], None, m["sent_by"] or m["created_by"],
+                      external_id="pending:" + str(s_.get("external_id") or s_["id"]))
+        except AgentError:
+            continue
+        if s_.get("chat_id"):
+            _upsert_chat(db, m["prospect_id"], s_["chat_id"])
+        out["sent"] += 1
+    for f in data.get("failed") or []:
+        db.execute("""UPDATE outreach_messages SET status='draft', send_error=? WHERE id=? AND status='queued'""",
+                   [str(f.get("error") or "Send failed")[:300], f.get("id")])
+        out["failed"] += 1
+    for chat in data.get("chats") or []:
+        pid = chat.get("prospect_id")
+        if not pid or not chat.get("chat_id"):
+            continue
+        _upsert_chat(db, pid, chat["chat_id"])
+        r = _import_messages(db, pid, chat.get("messages") or [])
+        out["imported"] += r["imported"]
+        out["replies"] += r["reply"]
+    _heartbeat(db, str(data.get("error") or ""))
+    db.commit()
+    return out
+
+
+def _upsert_chat(db, prospect_id, chat_id):
+    db.execute("""INSERT INTO beeper_chats (prospect_id, chat_id) VALUES (?,?)
+                  ON CONFLICT(prospect_id) DO UPDATE SET chat_id=excluded.chat_id,
+                  updated_at=CURRENT_TIMESTAMP""", [prospect_id, chat_id])
+
+
+def _import_messages(db, prospect_id, msgs):
+    res = {"imported": 0, "reply": 0}
+    msgs = sorted((m for m in msgs if (m.get("text") or "").strip()), key=lambda m: _ts(m.get("timestamp")))
+    row = db.execute("SELECT * FROM beeper_chats WHERE prospect_id=?", [prospect_id]).fetchone()
+    last_in, last_out = row["last_inbound_at"] or "", row["last_outbound_at"] or ""
+    prev_dir = None
+    for m in msgs:
+        ts, text, ext = _ts(m.get("timestamp")), m["text"].strip(), str(m.get("id") or "")
+        if not m.get("is_sender"):
+            prev_dir = "in"
+            if ts > last_in:
+                last_in = ts
+                db.execute("""UPDATE beeper_chats SET last_inbound_at=?, last_inbound_text=?
+                              WHERE prospect_id=?""", [ts, text[:500], prospect_id])
+            continue
+        prev_dir, was = "out", prev_dir
+        if ts > last_out:
+            last_out = ts
+            db.execute("UPDATE beeper_chats SET last_outbound_at=? WHERE prospect_id=?", [ts, prospect_id])
+        if ext and db.execute("SELECT 1 FROM outreach_messages WHERE external_id=?", [ext]).fetchone():
+            continue
+        # A message we sent from the app (or marked sent by hand): link it instead of duplicating.
+        same = db.execute("""SELECT id FROM outreach_messages WHERE prospect_id=? AND status='sent'
+                             AND TRIM(final_text)=? AND (external_id='' OR external_id IS NULL
+                                                         OR external_id LIKE 'pending:%')
+                             ORDER BY id LIMIT 1""", [prospect_id, text]).fetchone()
+        if same:
+            db.execute("UPDATE outreach_messages SET external_id=? WHERE id=?", [ext, same["id"]])
+            continue
+        prior = db.execute("""SELECT COUNT(*) FROM outreach_messages
+                              WHERE prospect_id=? AND status='sent' AND sent_at < ?""",
+                           [prospect_id, ts]).fetchone()[0]
+        if prior == 0:
+            stage = "first_dm"
+        elif was == "in":
+            stage = "conversation"   # replying to something they said
+        else:
+            stage = "follow_up"
+        db.execute("""INSERT INTO outreach_messages (prospect_id, stage, draft, final_text, status,
+                      sent_at, external_id, source) VALUES (?,?,'',?,'sent',?,?,'beeper')""",
+                   [prospect_id, stage, text, ts, ext])
+        res["imported"] += 1
+        status = db.execute("SELECT outreach_status FROM prospect_meta WHERE prospect_id=?",
+                            [prospect_id]).fetchone()
+        if not status or (status[0] or "").strip().lower() in ("", "not contacted"):
+            db.execute("""INSERT INTO prospect_meta (prospect_id, outreach_status, updated_at)
+                          VALUES (?, 'contacted', CURRENT_TIMESTAMP)
+                          ON CONFLICT(prospect_id) DO UPDATE SET outreach_status='contacted',
+                          updated_at=CURRENT_TIMESTAMP""", [prospect_id])
+    if last_in and last_in > last_out:
+        res["reply"] = 1
+    return res
+
 
 
 # ── Auto-drafting after a rating ─────────────────────────────────────────────
