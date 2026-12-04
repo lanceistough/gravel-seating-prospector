@@ -5,7 +5,7 @@ Run:  python3 -B app.py
 Open: http://localhost:5001
 """
 
-import os, json, sqlite3, hashlib, secrets, threading, yaml
+import os, json, sqlite3, hashlib, hmac, secrets, threading, yaml
 from datetime import datetime
 from pathlib import Path
 from functools import wraps
@@ -14,6 +14,9 @@ import pandas as pd
 from flask import (Flask, render_template_string, jsonify, request,
                    redirect, url_for, session, g)
 from dotenv import load_dotenv
+from werkzeug.security import generate_password_hash, check_password_hash
+
+import outreach_agent as oa
 
 load_dotenv()
 
@@ -141,13 +144,30 @@ def init_db():
     if "excluded" not in pcols:
         db.execute("ALTER TABLE prospects ADD COLUMN excluded TEXT DEFAULT ''")
         print("→ Added excluded column to prospects.")
+    oa.init_outreach_tables(db)
     db.commit()
     db.close()
 
 
 # ── Auth helpers ───────────────────────────────────────────────────────────────
 
-def hash_pw(pw): return hashlib.sha256(pw.encode()).hexdigest()
+def hash_pw(pw):
+    # Salted scrypt (Werkzeug). Old accounts stored an unsalted SHA-256 hex digest;
+    # those still verify below and get upgraded on their next successful login.
+    return generate_password_hash(pw, method="scrypt")
+
+def _is_legacy_hash(h):
+    return isinstance(h, str) and len(h) == 64 and all(c in "0123456789abcdef" for c in h)
+
+def verify_pw(stored, pw):
+    if not stored:
+        return False
+    if _is_legacy_hash(stored):
+        return hmac.compare_digest(stored, hashlib.sha256(pw.encode()).hexdigest())
+    try:
+        return check_password_hash(stored, pw)
+    except ValueError:
+        return False
 
 def login_required(f):
     @wraps(f)
@@ -176,7 +196,10 @@ def login():
         pw    = request.form.get("password","")
         db    = get_db()
         user  = db.execute("SELECT * FROM users WHERE email=?", [email]).fetchone()
-        if user and user["password_hash"] == hash_pw(pw):
+        if user and verify_pw(user["password_hash"], pw):
+            if _is_legacy_hash(user["password_hash"]):
+                db.execute("UPDATE users SET password_hash=? WHERE id=?", [hash_pw(pw), user["id"]])
+                db.commit()
             session["user_id"] = user["id"]
             return redirect(url_for("index"))
         error = "Invalid email or password."
@@ -320,6 +343,8 @@ def api_rate():
           rating=excluded.rating, updated_at=CURRENT_TIMESTAMP
     """, [prospect["id"], session["user_id"], rating])
     db.commit()
+    if isinstance(rating, (int, float)) and rating >= 1:
+        oa.auto_draft_async(DB_PATH, prospect["id"])
     return jsonify({"ok": True})
 
 @app.route("/api/update_row", methods=["POST"])
@@ -771,6 +796,54 @@ def admin_reset_password():
     return f"<h2 style='{style}'>✅ Password set for {email}. <a href='/login'>Go to login</a></h2>"
 
 
+# ── Outreach agent ────────────────────────────────────────────────────────────
+
+@app.route("/api/outreach/queue")
+@login_required
+def api_outreach_queue():
+    return jsonify(oa.build_queue(get_db()))
+
+@app.route("/api/outreach/draft", methods=["POST"])
+@login_required
+def api_outreach_draft():
+    data = request.json or {}
+    try:
+        d = oa.draft_for(get_db(), username=data.get("username"),
+                         guidance=str(data.get("guidance", ""))[:1000],
+                         user_id=session["user_id"])
+        return jsonify({"ok": True, **d})
+    except oa.AgentError as e:
+        return jsonify({"ok": False, "error": str(e)}), 400
+
+@app.route("/api/outreach/sent", methods=["POST"])
+@login_required
+def api_outreach_sent():
+    data = request.json or {}
+    try:
+        status = oa.mark_sent(get_db(), data.get("id"), data.get("text", ""), session["user_id"])
+        return jsonify({"ok": True, "new_status": status})
+    except oa.AgentError as e:
+        return jsonify({"ok": False, "error": str(e)}), 400
+
+@app.route("/api/outreach/skip", methods=["POST"])
+@login_required
+def api_outreach_skip():
+    oa.skip(get_db(), (request.json or {}).get("id"))
+    return jsonify({"ok": True})
+
+@app.route("/api/outreach/playbook", methods=["GET", "POST"])
+@login_required
+def api_outreach_playbook():
+    db = get_db()
+    if request.method == "POST":
+        pb = oa.save_playbook(db, request.json or {})
+    else:
+        pb = oa.get_playbook(db)
+    stages = [{"key": k, "label": v["label"]} for k, v in oa.STAGES.items()]
+    sent = db.execute("SELECT COUNT(*) FROM outreach_messages WHERE status='sent'").fetchone()[0]
+    return jsonify({"playbook": pb, "stages": stages, "examples_learned": sent})
+
+
 # ── HTML Templates ─────────────────────────────────────────────────────────────
 
 INVITE_HTML = """<!DOCTYPE html>
@@ -1066,6 +1139,43 @@ tr:hover td{background:#fafafa}
 .brand-chip button{background:none;border:none;color:#99aacc;cursor:pointer;
                    font-size:14px;padding:0;line-height:1}
 .brand-chip button:hover{color:#e00}
+
+/* ── OUTREACH TAB ─────────────────────────────────────────── */
+#outreach{display:none;padding:80px 24px 40px;max-width:820px;margin:0 auto}
+.o-head{display:flex;justify-content:space-between;align-items:flex-end;margin-bottom:18px;gap:16px}
+.o-head h2{font-size:20px;font-weight:700;margin-bottom:4px}
+.o-sub{font-size:13px;color:#888}
+.o-btn{padding:8px 14px;border-radius:8px;border:1.5px solid #e0e0e0;background:white;
+       font-size:13px;font-weight:600;color:#444;cursor:pointer;white-space:nowrap}
+.o-btn:hover{border-color:#111;color:#111}
+.o-btn.primary{background:#111;color:white;border-color:#111}
+.o-btn.primary:hover{background:#333}
+.o-btn:disabled{opacity:.5;cursor:default}
+.o-banner{background:#fff7e6;border:1px solid #ffd591;color:#8a5a00;border-radius:10px;
+          padding:12px 16px;font-size:13px;margin-bottom:16px}
+.o-card{background:white;border-radius:12px;box-shadow:0 2px 10px rgba(0,0,0,.06);
+        padding:18px 20px;margin-bottom:14px}
+.o-card-top{display:flex;align-items:center;gap:10px;margin-bottom:10px;flex-wrap:wrap}
+.o-name{font-weight:700;color:#111;font-size:15px}
+.o-stage{font-size:11px;font-weight:600;padding:3px 9px;border-radius:20px;background:#eef2ff;color:#3346a8}
+.o-meta{font-size:12px;color:#999}
+.o-card textarea{width:100%;min-height:84px;border:1.5px solid #e8e8e8;border-radius:8px;
+                 padding:10px 12px;font-size:14px;line-height:1.5;font-family:inherit;resize:vertical;outline:none}
+.o-card textarea:focus{border-color:#111}
+.o-actions{display:flex;gap:8px;margin-top:10px;flex-wrap:wrap;align-items:center}
+.o-guidance{flex:1;min-width:180px;padding:8px 10px;border:1.5px solid #e8e8e8;border-radius:8px;font-size:12px;outline:none}
+.o-history{font-size:12px;color:#777;margin-bottom:10px;border-left:3px solid #f0f0f0;padding-left:10px}
+.o-history div{margin-bottom:3px}
+.o-err{color:#dc2626;font-size:12px;margin-top:6px}
+.o-drafting{color:#999;font-size:13px;padding:14px 0}
+#o-playbook{display:none;background:white;border-radius:12px;box-shadow:0 2px 10px rgba(0,0,0,.06);padding:22px;margin-bottom:20px}
+#o-playbook label{display:block;font-size:12px;font-weight:600;color:#555;text-transform:uppercase;letter-spacing:.4px;margin:14px 0 5px}
+#o-playbook textarea,#o-playbook input{width:100%;border:1.5px solid #e0e0e0;border-radius:8px;padding:9px 11px;font-size:13px;font-family:inherit;outline:none}
+#o-playbook textarea{min-height:64px;resize:vertical}
+#o-playbook .o-nums{display:flex;gap:14px}
+#o-playbook .o-nums > div{flex:1}
+.o-section-title{font-size:13px;font-weight:700;color:#555;margin:26px 0 10px;text-transform:uppercase;letter-spacing:.4px}
+.o-wait-row{display:flex;justify-content:space-between;font-size:13px;padding:8px 0;border-bottom:1px solid #f3f3f3;color:#555}
 </style>
 </head><body>
 
@@ -1073,6 +1183,7 @@ tr:hover td{background:#fafafa}
   <img src="/static/logo.png" class="logo" alt="Product Seeding">
   <button class="tab-btn {% if tab=='discover' %}active{% endif %}" onclick="showTab('discover')">Discover</button>
   <button class="tab-btn {% if tab=='reviewed' %}active{% endif %}" onclick="showTab('reviewed')">Reviewed</button>
+  <button class="tab-btn {% if tab=='outreach' %}active{% endif %}" onclick="showTab('outreach')">Outreach</button>
   <button class="tab-btn {% if tab=='settings' %}active{% endif %}" onclick="showTab('settings')">Settings</button>
   <button class="tab-btn {% if tab=='analysis' %}active{% endif %}" onclick="showTab('analysis')">Analysis</button>
   <div class="spacer"></div>
@@ -1148,6 +1259,43 @@ tr:hover td{background:#fafafa}
       <tbody id="reviewed-tbody"></tbody>
     </table>
   </div>
+</div>
+
+<!-- ── OUTREACH ───────────────────────────────────────────── -->
+<div id="outreach">
+  <div class="o-head">
+    <div>
+      <h2>Outreach</h2>
+      <div class="o-sub" id="o-sub">Creators the team rated highly. The agent drafts each next message; you send it.</div>
+    </div>
+    <div style="display:flex;gap:8px">
+      <button class="o-btn" onclick="togglePlaybook()">✍️ Playbook</button>
+      <button class="o-btn" onclick="loadOutreach()">↻ Refresh</button>
+    </div>
+  </div>
+  <div id="o-banner" class="o-banner" style="display:none"></div>
+  <div id="o-playbook">
+    <div style="font-size:15px;font-weight:700;margin-bottom:2px">Playbook</div>
+    <div class="o-sub" id="o-learned">Your scripts and voice. The agent follows these, and learns from every message you actually send.</div>
+    <label>What we're sending &amp; why</label>
+    <textarea id="pb-about" style="min-height:90px"></textarea>
+    <label>Voice &amp; rules</label>
+    <textarea id="pb-voice"></textarea>
+    <label>Sign-off / who it's from</label>
+    <input id="pb-sign_off" type="text">
+    <div id="pb-scripts"></div>
+    <div class="o-nums">
+      <div><label>Min team rating</label><input id="pb-min_rating" type="number" min="1" max="5"></div>
+      <div><label>Days before follow-up</label><input id="pb-nudge_days" type="number" min="1" max="60"></div>
+      <div><label>Max follow-ups</label><input id="pb-max_followups" type="number" min="0" max="5"></div>
+    </div>
+    <div class="o-actions" style="margin-top:16px">
+      <button class="o-btn primary" onclick="savePlaybook()">Save playbook</button>
+      <span id="pb-msg" class="o-meta"></span>
+    </div>
+  </div>
+  <div id="o-ready"></div>
+  <div id="o-waiting"></div>
 </div>
 
 <!-- ── SETTINGS ──────────────────────────────────────────── -->
@@ -1307,17 +1455,190 @@ let sortCol = 'avg_rating', sortAsc = false;
 let filterMin = 1, filterMax = 5;
 
 // ── Tab switching ──────────────────────────────────────────
+const TABS = ['discover','reviewed','outreach','settings','analysis'];
 function showTab(tab) {
-  ['discover','reviewed','settings','analysis'].forEach(t =>
+  TABS.forEach(t =>
     document.getElementById(t).style.display = 'none');
   document.getElementById(tab).style.display = tab==='discover' ? 'flex' : 'block';
   document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
-  const idx = ['discover','reviewed','settings','analysis'].indexOf(tab);
+  const idx = TABS.indexOf(tab);
   document.querySelectorAll('.tab-btn')[idx].classList.add('active');
   if (tab==='reviewed') loadReviewed();
   if (tab==='settings') loadSettings();
   if (tab==='analysis') loadAnalysis();
+  if (tab==='outreach') loadOutreach();
   history.replaceState(null,'','/?tab='+tab);
+}
+
+// ── Outreach ───────────────────────────────────────────────
+let outreachData = null;
+let outreachDrafting = 0;
+const outreachPending = [];
+const outreachQueued = new Set();
+const AUTO_DRAFT_LIMIT = 10;  // auto-draft the top creators; the rest draft on click
+
+function escH(v) {
+  return String(v == null ? '' : v).replace(/[&<>"']/g, c =>
+    ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[c]);
+}
+
+async function loadOutreach() {
+  const res = await fetch('/api/outreach/queue');
+  outreachData = await res.json();
+  const b = document.getElementById('o-banner');
+  if (!outreachData.agent_ready) {
+    b.style.display = 'block';
+    b.innerHTML = '<b>Agent not connected yet.</b> Add <code>ANTHROPIC_API_KEY</code> in Railway → your service → Variables, then refresh. You can still write your Playbook now.';
+  } else b.style.display = 'none';
+  document.getElementById('o-sub').textContent =
+    'Creators rated ★' + outreachData.min_rating + '+ by the team. The agent drafts each next message; you send it on Instagram.';
+  renderOutreach();
+  if (outreachData.agent_ready) {
+    outreachData.ready.slice(0, AUTO_DRAFT_LIMIT).filter(i => !i.draft).forEach(i => queueDraft(i.username));
+  }
+}
+
+function renderOutreach() {
+  const ready = outreachData.ready;
+  const el = document.getElementById('o-ready');
+  if (!ready.length) {
+    el.innerHTML = '<div class="o-card" style="text-align:center;color:#888">Nothing to send right now. Rate more creators on Discover, or check back when follow-ups come due.</div>';
+  } else {
+    el.innerHTML = '<div class="o-section-title">Ready to send · ' + ready.length + '</div>' +
+      ready.map((it, i) => outreachCard(it, i)).join('');
+  }
+  const w = outreachData.waiting;
+  document.getElementById('o-waiting').innerHTML = w.length ?
+    '<div class="o-section-title">Waiting · ' + w.length + '</div><div class="o-card">' +
+    w.map(it => '<div class="o-wait-row"><span><b>' + escH(it.full_name || it.username) + '</b> <span class="o-meta">@' +
+      escH(it.username) + ' · ' + escH(it.outreach_status) + '</span></span><span class="o-meta">' + escH(it.waiting) + '</span></div>').join('') +
+    '</div>' : '';
+}
+
+function outreachCard(it, i) {
+  const hist = (it.history || []).slice(0, 3).map(h =>
+    '<div><span class="o-meta">' + escH((h.sent_at || '').slice(0, 10)) + ' · ' + escH(h.stage) + ':</span> ' + escH(h.final_text) + '</div>').join('');
+  const body = it.draft ?
+    '<textarea id="o-text-' + i + '">' + escH(it.draft.draft) + '</textarea>' +
+    '<div class="o-actions">' +
+      '<button class="o-btn primary" onclick="copyAndOpen(' + i + ')">📋 Copy &amp; open DM</button>' +
+      '<button class="o-btn" onclick="markSent(' + i + ')">✓ Mark sent</button>' +
+      '<input class="o-guidance" id="o-guid-' + i + '" placeholder="Tell the agent what to change…" onkeydown="if(event.key===' + "'Enter'" + ')regenDraft(' + i + ')">' +
+      '<button class="o-btn" onclick="regenDraft(' + i + ')">↻ Redraft</button>' +
+      '<button class="o-btn" onclick="skipDraft(' + i + ')" title="Not now">Skip</button>' +
+    '</div>' :
+    '<div class="o-drafting" id="o-drafting-' + i + '">' + (!outreachData.agent_ready ? 'Waiting for the agent to be connected.' :
+      outreachQueued.has(it.username) ? '✍️ Agent is drafting…' :
+      '<button class="o-btn" onclick="draftOne(' + i + ')">✍️ Draft message</button>') + '</div>';
+  return '<div class="o-card" id="o-card-' + i + '">' +
+    '<div class="o-card-top"><span class="o-name">' + escH(it.full_name || it.username) + '</span>' +
+    '<a class="t-handle" href="' + escH(it.profile_url || ('https://instagram.com/' + it.username)) + '" target="_blank">@' + escH(it.username) + '</a>' +
+    '<span class="o-stage">' + escH(it.stage_label) + '</span>' +
+    '<span class="o-meta">★ ' + it.avg_rating + ' · ' + fmt(it.followers) + ' followers' + (it.outreach_status ? ' · ' + escH(it.outreach_status) : '') + '</span></div>' +
+    (it.notes ? '<div class="o-meta" style="margin-bottom:8px">📝 ' + escH(it.notes) + '</div>' : '') +
+    (hist ? '<div class="o-history">' + hist + '</div>' : '') +
+    body + '<div class="o-err" id="o-err-' + i + '"></div></div>';
+}
+
+function draftOne(i) {
+  queueDraft(outreachData.ready[i].username);
+  document.getElementById('o-drafting-' + i).textContent = '✍️ Agent is drafting…';
+}
+
+function queueDraft(username, guidance) {
+  if (outreachQueued.has(username)) return;
+  outreachQueued.add(username);
+  outreachPending.push({username, guidance});
+  pumpDrafts();
+}
+
+async function pumpDrafts() {
+  while (outreachDrafting < 2 && outreachPending.length) {
+    const job = outreachPending.shift();
+    outreachDrafting++;
+    requestDraft(job.username, job.guidance).finally(() => { outreachQueued.delete(job.username); outreachDrafting--; pumpDrafts(); });
+  }
+}
+
+async function requestDraft(username, guidance) {
+  const res = await fetch('/api/outreach/draft', {method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({username, guidance: guidance || ''})});
+  const d = await res.json();
+  const i = outreachData.ready.findIndex(x => x.username === username);
+  if (i < 0) return;
+  if (d.ok) {
+    outreachData.ready[i].draft = {id: d.id, draft: d.draft};
+    const card = document.getElementById('o-card-' + i);
+    if (card) card.outerHTML = outreachCard(outreachData.ready[i], i);
+  } else {
+    const dr = document.getElementById('o-drafting-' + i);
+    if (dr) dr.textContent = '';
+    const e = document.getElementById('o-err-' + i);
+    if (e) e.textContent = d.error || 'Draft failed.';
+  }
+}
+
+async function copyAndOpen(i) {
+  const it = outreachData.ready[i];
+  const text = document.getElementById('o-text-' + i).value;
+  try { await navigator.clipboard.writeText(text); } catch (e) {}
+  window.open('https://ig.me/m/' + encodeURIComponent(it.username), '_blank');
+}
+
+async function markSent(i) {
+  const it = outreachData.ready[i];
+  const text = document.getElementById('o-text-' + i).value;
+  const res = await fetch('/api/outreach/sent', {method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({id: it.draft.id, text})});
+  const d = await res.json();
+  if (!d.ok) { document.getElementById('o-err-' + i).textContent = d.error; return; }
+  loadOutreach();
+}
+
+async function regenDraft(i) {
+  const it = outreachData.ready[i];
+  const g = document.getElementById('o-guid-' + i);
+  const guidance = g ? g.value : '';
+  it.draft = null;
+  document.getElementById('o-card-' + i).outerHTML = outreachCard(it, i);
+  requestDraft(it.username, guidance);
+}
+
+async function skipDraft(i) {
+  const it = outreachData.ready[i];
+  await fetch('/api/outreach/skip', {method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({id: it.draft.id})});
+  outreachData.ready.splice(i, 1);
+  renderOutreach();
+}
+
+let playbookStages = [];
+async function togglePlaybook() {
+  const el = document.getElementById('o-playbook');
+  if (el.style.display === 'block') { el.style.display = 'none'; return; }
+  const res = await fetch('/api/outreach/playbook');
+  const d = await res.json();
+  playbookStages = d.stages;
+  const pb = d.playbook;
+  ['about','voice','sign_off','min_rating','nudge_days','max_followups'].forEach(k =>
+    document.getElementById('pb-' + k).value = pb[k]);
+  document.getElementById('pb-scripts').innerHTML = d.stages.map(s =>
+    '<label>Script · ' + escH(s.label) + '</label><textarea id="pb-script-' + s.key + '">' + escH(pb.scripts[s.key] || '') + '</textarea>').join('');
+  document.getElementById('o-learned').textContent =
+    'Your scripts and voice. The agent follows these, and learns from every message you send (' + d.examples_learned + ' so far).';
+  el.style.display = 'block';
+}
+
+async function savePlaybook() {
+  const body = {scripts: {}};
+  ['about','voice','sign_off','min_rating','nudge_days','max_followups'].forEach(k =>
+    body[k] = document.getElementById('pb-' + k).value);
+  playbookStages.forEach(s => body.scripts[s.key] = document.getElementById('pb-script-' + s.key).value);
+  const res = await fetch('/api/outreach/playbook', {method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify(body)});
+  const msg = document.getElementById('pb-msg');
+  msg.textContent = res.ok ? '✓ Saved. New drafts will use it.' : 'Save failed.';
+  if (res.ok) loadOutreach();
 }
 
 // ── Settings ───────────────────────────────────────────────
