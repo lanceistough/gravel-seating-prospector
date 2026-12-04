@@ -30,24 +30,31 @@ STAGE_ORDER = list(STAGES)
 
 DEFAULT_PLAYBOOK = {
     "about": (
-        "We're Gravel. We send free product to outdoor creators we genuinely like — "
-        "no contract, no posting requirement. If they love it, a post or story is appreciated.\n"
-        "Product: [what you're sending]\n"
-        "Why them: we found them through brands like the ones in their 'source brands'."
+        "We're Gravel (@gravel), a small travel-gear brand: functional, minimal gear that's built "
+        "to last, with a lifetime warranty on everything.\n"
+        "What we're sending: an UltraPak packable blanket. It's light, packs down small, and is "
+        "made for campsites, trailheads, road trips, layovers and cold vans. If a creator is "
+        "clearly more of a city or airport traveler, offer the Explorer Plus toiletry bag instead.\n"
+        "The deal: it's a gift. No contract, no required post. If they love it, a post or story "
+        "is appreciated, never expected.\n"
+        "Why them: we found them through outdoor brands they post about (see 'found via brands') "
+        "and the team liked their content."
     ),
     "voice": (
-        "Casual, short, human. Lowercase is fine. No marketing speak, no emojis overload "
-        "(one max). Mention one specific thing about their content so it's clearly not a mass DM. "
-        "Never promise payment. Never pressure."
+        "Calm, short, human, like a real person at a small brand, not a marketing team. "
+        "Lowercase is fine. At most one emoji. No hype words (amazing opportunity, collab, "
+        "ambassador, exposure). Mention one specific, real thing from their content so it's "
+        "obviously not a mass DM. Never promise payment, never pressure, never mention sales "
+        "or discount codes."
     ),
     "sign_off": "Lance @ Gravel",
     "scripts": {
-        "first_dm": "hey {name}! big fan of your [specific thing]. we make [product] at gravel and would love to send you one, no strings. want one?",
-        "follow_up": "hey {name}, just bumping this in case it got buried — offer still stands!",
-        "address_request": "amazing! what's the best address + size/color to send it to?",
-        "address_nudge": "hey! still want that [product]? just need an address and we'll get it out this week",
-        "shipped": "it's on the way! let me know what you think once it lands",
-        "thank_you": "just saw your post — thank you!! means a lot to us",
+        "first_dm": "hey {first name}! been loving your [one specific thing from their posts]. i'm lance from gravel, we make packable travel/camp gear. would love to send you one of our ultrapak blankets, no strings attached. want one?",
+        "follow_up": "hey {first name}, bumping this in case it got buried. offer for the blanket still stands, no pressure either way!",
+        "address_request": "awesome! what's the best shipping address (and name) to send it to?",
+        "address_nudge": "hey! still keen on the blanket? just need a shipping address and we'll get it out this week",
+        "shipped": "your ultrapak is on the way! hope it earns a spot in the pack. let me know what you think once it lands",
+        "thank_you": "just saw your post with the blanket, thank you so much! really means a lot to a small team like ours",
     },
     "min_rating": 4,
     "nudge_days": 5,
