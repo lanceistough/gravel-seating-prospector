@@ -62,6 +62,9 @@ DEFAULT_PLAYBOOK = {
     "min_rating": 4,
     "nudge_days": 5,
     "max_followups": 2,
+    # Whose messages teach the agent: user IDs. Only messages sent through the app count;
+    # DMs picked up from Beeper never do (can't tell who on the team typed them).
+    "learn_from_users": [1],
 }
 
 
@@ -133,6 +136,8 @@ def save_playbook(db, data):
                 pb["scripts"][stage] = str(data["scripts"][stage])[:4000]
     if "auto_draft" in data:
         pb["auto_draft"] = bool(data["auto_draft"])
+    if isinstance(data.get("learn_from_users"), list):
+        pb["learn_from_users"] = sorted({int(x) for x in data["learn_from_users"] if str(x).isdigit()})
     for k, lo, hi in (("min_rating", 1, 5), ("nudge_days", 1, 60), ("max_followups", 0, 5)):
         if k in data:
             try:
@@ -272,10 +277,25 @@ How to write it:
 Output only the message text, exactly as it should be sent."""
 
 
+def learning_filter(pb):
+    """SQL condition + args selecting the sent messages the agent may learn from."""
+    users = pb.get("learn_from_users") or []
+    cond = "status='sent' AND final_text != '' AND COALESCE(source, '') != 'beeper'"
+    if users:
+        cond += f" AND sent_by IN ({','.join('?' * len(users))})"
+    return cond, list(users)
+
+
+def count_learned(db):
+    cond, args = learning_filter(get_playbook(db))
+    return db.execute(f"SELECT COUNT(*) FROM outreach_messages WHERE {cond}", args).fetchone()[0]
+
+
 def _examples_block(db):
-    rows = db.execute("""SELECT stage, draft, final_text FROM outreach_messages
-                         WHERE status='sent' AND final_text != ''
-                         ORDER BY sent_at DESC, id DESC LIMIT 40""").fetchall()
+    cond, args = learning_filter(get_playbook(db))
+    rows = db.execute(f"""SELECT stage, draft, final_text FROM outreach_messages
+                          WHERE {cond}
+                          ORDER BY sent_at DESC, id DESC LIMIT 40""", args).fetchall()
     if not rows:
         return "(None yet. Rely on the scripts and voice notes.)"
     per_stage, edited = {}, []

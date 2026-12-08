@@ -888,9 +888,10 @@ def api_outreach_playbook():
         pb = oa.save_playbook(db, request.json or {})
     else:
         pb = oa.get_playbook(db)
-    stages = [{"key": k, "label": v["label"]} for k, v in oa.STAGES.items()]
-    sent = db.execute("SELECT COUNT(*) FROM outreach_messages WHERE status='sent'").fetchone()[0]
-    return jsonify({"playbook": pb, "stages": stages, "examples_learned": sent})
+    stages = [{"key": k, "label": v["label"]} for k, v in oa.STAGES.items() if k != "conversation"]
+    users = [dict(u) for u in db.execute("SELECT id, name, email FROM users ORDER BY id").fetchall()]
+    return jsonify({"playbook": pb, "stages": stages, "users": users,
+                    "examples_learned": oa.count_learned(db)})
 
 
 # ── HTML Templates ─────────────────────────────────────────────────────────────
@@ -1340,6 +1341,9 @@ tr:hover td{background:#fafafa}
       <div><label>Days before follow-up</label><input id="pb-nudge_days" type="number" min="1" max="60"></div>
       <div><label>Max follow-ups</label><input id="pb-max_followups" type="number" min="0" max="5"></div>
     </div>
+    <label>Learn my voice from</label>
+    <div class="o-sub" style="margin-bottom:6px">Only messages these people send through this app (Mark sent or Send via Beeper) teach the agent. DMs typed straight into Instagram never do.</div>
+    <div id="pb-learn" style="display:flex;gap:14px;flex-wrap:wrap"></div>
     <label style="display:flex;align-items:center;gap:8px;text-transform:none;letter-spacing:0;font-size:13px;color:#444;margin-top:16px">
       <input id="pb-auto_draft" type="checkbox" style="width:auto"> Agent drafts automatically (top 10, and after each high rating). Off = you write, it learns.
     </label>
@@ -1766,10 +1770,15 @@ async function togglePlaybook() {
   ['about','voice','sign_off','min_rating','nudge_days','max_followups'].forEach(k =>
     document.getElementById('pb-' + k).value = pb[k]);
   document.getElementById('pb-auto_draft').checked = !!pb.auto_draft;
+  const learn = pb.learn_from_users || [];
+  document.getElementById('pb-learn').innerHTML = (d.users || []).map(u =>
+    '<label style="display:flex;align-items:center;gap:6px;text-transform:none;letter-spacing:0;font-size:13px;color:#444;margin:0">' +
+    '<input type="checkbox" class="pb-learn-user" value="' + u.id + '" style="width:auto"' + (learn.includes(u.id) ? ' checked' : '') + '> ' +
+    escH(u.name || u.email) + '</label>').join('');
   document.getElementById('pb-scripts').innerHTML = d.stages.map(s =>
     '<label>Script · ' + escH(s.label) + '</label><textarea id="pb-script-' + s.key + '">' + escH(pb.scripts[s.key] || '') + '</textarea>').join('');
   document.getElementById('o-learned').textContent =
-    'Your scripts and voice. The agent follows these, and learns from every message you send (' + d.examples_learned + ' so far).';
+    'Your scripts and voice. The agent follows these, and learns from the messages you choose below (' + d.examples_learned + ' so far).';
   el.style.display = 'block';
 }
 
@@ -1778,6 +1787,7 @@ async function savePlaybook() {
   ['about','voice','sign_off','min_rating','nudge_days','max_followups'].forEach(k =>
     body[k] = document.getElementById('pb-' + k).value);
   body.auto_draft = document.getElementById('pb-auto_draft').checked;
+  body.learn_from_users = [...document.querySelectorAll('.pb-learn-user:checked')].map(x => parseInt(x.value));
   playbookStages.forEach(s => body.scripts[s.key] = document.getElementById('pb-script-' + s.key).value);
   const res = await fetch('/api/outreach/playbook', {method:'POST', headers:{'Content-Type':'application/json'},
     body: JSON.stringify(body)});
