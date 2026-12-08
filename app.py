@@ -1348,6 +1348,15 @@ tr:hover td{background:#fafafa}
       <span id="pb-msg" class="o-meta"></span>
     </div>
   </div>
+  <div id="o-firstdm" class="o-card">
+    <div style="display:flex;justify-content:space-between;align-items:baseline;gap:12px">
+      <div style="font-size:15px;font-weight:700">Your first DM</div>
+      <span id="fd-msg" class="o-meta"></span>
+    </div>
+    <div class="o-sub" style="margin:2px 0 10px">Write the first message the way you'd send it. <b>{first name}</b> fills in automatically; put anything personal in [brackets] and you'll fill it per creator. "Write it myself" starts from this, and the agent uses it as the backbone of its drafts.</div>
+    <textarea id="fd-text" style="width:100%;min-height:96px;border:1.5px solid #e8e8e8;border-radius:8px;padding:10px 12px;font-size:14px;line-height:1.5;font-family:inherit;resize:vertical;outline:none" oninput="document.getElementById('fd-msg').textContent='Unsaved changes'"></textarea>
+    <div class="o-actions"><button class="o-btn primary" onclick="saveFirstDm()">Save first DM</button></div>
+  </div>
   <div id="o-ready"></div>
   <div id="o-waiting"></div>
 </div>
@@ -1552,6 +1561,10 @@ async function loadOutreach() {
       '. Messages you send via Beeper wait until your Mac is on with Beeper open.';
   document.getElementById('o-sub').textContent =
     'Creators rated ★' + outreachData.min_rating + '+ by the team. Write each DM yourself or let the agent draft it; it learns from every message you send.';
+  const fd = document.getElementById('fd-text');
+  if (document.activeElement !== fd && document.getElementById('fd-msg').textContent !== 'Unsaved changes') {
+    fd.value = outreachData.first_dm_script || '';
+  }
   renderOutreach();
   if (outreachData.agent_ready && outreachData.auto_draft) {
     outreachData.ready.slice(0, AUTO_DRAFT_LIMIT).filter(i => !i.draft).forEach(i => queueDraft(i.username));
@@ -1633,6 +1646,19 @@ async function cancelSend(i) {
   document.getElementById('o-card-' + i).outerHTML = outreachCard(it, i);
 }
 
+async function saveFirstDm() {
+  const text = document.getElementById('fd-text').value;
+  const res = await fetch('/api/outreach/playbook', {method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({scripts: {first_dm: text}})});
+  document.getElementById('fd-msg').textContent = res.ok ? '✓ Saved' : 'Save failed, try again';
+  if (res.ok) { outreachData.first_dm_script = text; outreachData.ready.forEach(it => { if (it.stage === 'first_dm') it.script = text; }); }
+}
+
+function fillTemplate(tpl, it) {
+  const fn = ((it.full_name || '').trim().split(' ')[0] || it.username || '').trim();
+  return (tpl || '').split('{first name}').join(fn).split('{First name}').join(fn).split('{name}').join(fn);
+}
+
 async function writeMyself(i) {
   const it = outreachData.ready[i];
   const res = await fetch('/api/outreach/manual', {method:'POST', headers:{'Content-Type':'application/json'},
@@ -1641,7 +1667,13 @@ async function writeMyself(i) {
   if (!d.ok) { document.getElementById('o-err-' + i).textContent = d.error; return; }
   it.draft = {id: d.id, draft: ''};
   document.getElementById('o-card-' + i).outerHTML = outreachCard(it, i);
-  document.getElementById('o-text-' + i).focus();
+  const t = document.getElementById('o-text-' + i);
+  if (it.stage === 'first_dm' && outreachData.first_dm_script) {
+    t.value = fillTemplate(outreachData.first_dm_script, it);
+    const b = t.value.indexOf('[');
+    t.focus();
+    if (b >= 0) t.setSelectionRange(b, t.value.indexOf(']', b) + 1 || t.value.length);
+  } else t.focus();
 }
 
 function writeOwn(i) {

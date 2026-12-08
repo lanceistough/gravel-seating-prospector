@@ -252,6 +252,7 @@ def build_queue(db):
     waiting.sort(key=lambda x: -x["avg_rating"])
     return {"ready": ready, "waiting": waiting, "min_rating": pb["min_rating"],
             "auto_draft": bool(pb.get("auto_draft")), "beeper": beeper_status(db),
+            "first_dm_script": pb["scripts"].get("first_dm", ""),
             "agent_ready": bool(os.environ.get("ANTHROPIC_API_KEY"))}
 
 
