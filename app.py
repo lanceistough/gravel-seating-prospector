@@ -2301,7 +2301,7 @@ function renderTable() {
     <th onclick="sortBy('followers')">Followers</th>
     <th onclick="sortBy('avg_rating')">Rating</th>
     <th>Status</th><th>Notes</th>
-    <th onclick="sortBy('score')">Score</th><th></th>`;
+    <th onclick="sortBy('score')">Score</th><th>DM</th><th></th>`;
 
   const tbody = document.getElementById('reviewed-tbody');
   tbody.innerHTML = rows.map(r => {
@@ -2339,6 +2339,8 @@ function renderTable() {
           onkeydown="if(event.key==='Enter')this.blur()">
       </td>
       <td style="color:#888">${r.score||0}</td>
+      <td><button class="o-btn" style="padding:5px 10px;font-size:12px" data-u="${escH(r.username)}"
+            onclick="openRowDm(this.dataset.u, this)">✍️ DM</button></td>
       <td>
         <button onclick="excludeFromReviewed('${r.username}')"
           style="padding:4px 10px;border:1.5px solid #e0e0e0;border-radius:12px;background:white;
@@ -2349,6 +2351,76 @@ function renderTable() {
       </td>
     </tr>`;
   }).join('');
+}
+
+// ── Write a DM straight from the Reviewed table ───────────
+const rowDm = {};
+
+async function openRowDm(username, btn) {
+  const tr = btn.closest('tr');
+  const next = tr.nextElementSibling;
+  if (next && next.classList.contains('dm-row')) { next.remove(); return; }
+  const res = await fetch('/api/outreach/manual', {method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({username})});
+  const d = await res.json();
+  const row = document.createElement('tr');
+  row.className = 'dm-row';
+  const key = 'dm-' + username.replace(/[^a-zA-Z0-9]/g, '_');
+  if (!d.ok) {
+    row.innerHTML = '<td colspan="8" style="background:#fafafa"><span class="o-meta">' + escH(d.error) + '</span></td>';
+    tr.after(row); return;
+  }
+  rowDm[username] = d;
+  const text = d.text || fillTemplate(d.script, d);
+  const queued = d.status === 'queued';
+  row.innerHTML = '<td colspan="8" style="background:#fafafa;padding:12px 14px">' +
+    '<div class="o-meta" style="margin-bottom:6px"><span class="o-stage">' + escH(d.stage_label) + '</span> to @' + escH(username) + '</div>' +
+    '<textarea id="' + key + '-text" ' + (queued ? 'disabled ' : '') + 'style="width:100%;min-height:80px;border:1.5px solid #e8e8e8;border-radius:8px;padding:10px 12px;font-size:14px;line-height:1.5;font-family:inherit;resize:vertical;outline:none">' + escH(text) + '</textarea>' +
+    '<div class="o-actions">' + (queued ?
+      '<span class="o-meta">⏳ Queued, sends from your Beeper on the next sync.</span><button class="o-btn" data-u="' + escH(username) + '" onclick="rowCancel(this.dataset.u)">Cancel</button>' :
+      (d.beeper_configured ? '<button class="o-btn primary" data-u="' + escH(username) + '" onclick="rowBeeper(this.dataset.u)">📤 Send via Beeper</button>' : '') +
+      '<button class="o-btn' + (d.beeper_configured ? '' : ' primary') + '" data-u="' + escH(username) + '" onclick="rowCopy(this.dataset.u)">📋 Copy &amp; open DM</button>' +
+      '<button class="o-btn" data-u="' + escH(username) + '" onclick="rowSent(this.dataset.u)">✓ Mark sent</button>') +
+      '<span class="o-meta" id="' + key + '-msg">' + escH(d.send_error ? 'Beeper couldn\u2019t send this: ' + d.send_error : '') + '</span></div></td>';
+  tr.after(row);
+  const t = document.getElementById(key + '-text');
+  if (!queued) {
+    t.focus();
+    const b = t.value.indexOf('[');
+    if (b >= 0) t.setSelectionRange(b, t.value.indexOf(']', b) + 1 || t.value.length);
+  }
+}
+
+function rowKey(u) { return 'dm-' + u.replace(/[^a-zA-Z0-9]/g, '_'); }
+
+async function rowCopy(u) {
+  try { await navigator.clipboard.writeText(document.getElementById(rowKey(u) + '-text').value); } catch (e) {}
+  window.open('https://ig.me/m/' + encodeURIComponent(u), '_blank');
+  document.getElementById(rowKey(u) + '-msg').textContent = 'Copied. After you send it on Instagram, click Mark sent.';
+}
+
+async function rowSent(u) {
+  const res = await fetch('/api/outreach/sent', {method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({id: rowDm[u].id, text: document.getElementById(rowKey(u) + '-text').value})});
+  const d = await res.json();
+  if (!d.ok) { document.getElementById(rowKey(u) + '-msg').textContent = d.error; return; }
+  loadReviewed();
+}
+
+async function rowBeeper(u) {
+  const res = await fetch('/api/outreach/send_beeper', {method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({id: rowDm[u].id, text: document.getElementById(rowKey(u) + '-text').value})});
+  const d = await res.json();
+  const msg = document.getElementById(rowKey(u) + '-msg');
+  if (!d.ok) { msg.textContent = d.error; return; }
+  document.getElementById(rowKey(u) + '-text').disabled = true;
+  msg.textContent = '⏳ Queued, sends from your Beeper within about 2 minutes. Status updates after it sends.';
+}
+
+async function rowCancel(u) {
+  await fetch('/api/outreach/unqueue', {method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({id: rowDm[u].id})});
+  loadReviewed();
 }
 
 async function excludeFromReviewed(username) {

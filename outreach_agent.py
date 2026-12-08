@@ -443,15 +443,20 @@ def start_manual(db, username, user_id=None):
                                prospect["meta_updated_at"], pb)
     if not stage:
         raise AgentError(f"Nothing to send right now ({reason or 'no next step for this status'}).")
-    existing = db.execute("""SELECT id FROM outreach_messages WHERE prospect_id=? AND stage=?
-                             AND status IN ('draft','queued') ORDER BY id DESC LIMIT 1""",
-                          [prospect["id"], stage]).fetchone()
+    existing = db.execute("""SELECT id, draft, final_text, status, send_error FROM outreach_messages
+                             WHERE prospect_id=? AND stage=? AND status IN ('draft','queued')
+                             ORDER BY id DESC LIMIT 1""", [prospect["id"], stage]).fetchone()
+    info = {"stage": stage, "stage_label": STAGES[stage]["label"], "script": pb["scripts"].get(stage, ""),
+            "full_name": prospect["full_name"] or "", "username": prospect["username"],
+            "beeper_configured": bool(os.environ.get("SYNC_SECRET"))}
     if existing:
-        return {"id": existing["id"], "stage": stage}
+        return {**info, "id": existing["id"], "status": existing["status"],
+                "text": existing["final_text"] or existing["draft"] or "",
+                "send_error": existing["send_error"] or ""}
     cur = db.execute("""INSERT INTO outreach_messages (prospect_id, stage, draft, created_by)
                         VALUES (?,?,'',?)""", [prospect["id"], stage, user_id])
     db.commit()
-    return {"id": cur.lastrowid, "stage": stage}
+    return {**info, "id": cur.lastrowid, "status": "draft", "text": "", "send_error": ""}
 
 
 def mark_sent(db, msg_id, final_text, user_id, external_id=""):
