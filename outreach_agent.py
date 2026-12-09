@@ -11,7 +11,8 @@ used as an example for future drafts, so it learns your voice over time.
 Requires ANTHROPIC_API_KEY in the environment.
 """
 
-import json, os, sqlite3, threading
+import json
+import re, os, sqlite3, threading
 from datetime import datetime, timezone
 
 MODEL = "claude-opus-5-5"
@@ -224,6 +225,30 @@ ELIGIBLE_SQL = """
 """
 
 
+def found_via(db, rows):
+    """{prospect_id: [{"brand", "post_url"}]} — the brands whose Tagged page we found them on,
+    with the post that tags the brand when we have it."""
+    ids = [r["id"] for r in rows]
+    if not ids:
+        return {}
+    posts = {}
+    for i in range(0, len(ids), 500):
+        chunk = ids[i:i + 500]
+        for p in db.execute(f"""SELECT prospect_id, url, caption FROM posts
+                                WHERE prospect_id IN ({','.join('?' * len(chunk))}) AND caption LIKE '%@%'
+                                ORDER BY post_timestamp DESC""", chunk):
+            posts.setdefault(p["prospect_id"], []).append(p)
+    out = {}
+    for r in rows:
+        items = []
+        for b in [b.strip().lstrip("@") for b in (r["source_brands_str"] or "").split(",") if b.strip()]:
+            hit = next((p["url"] for p in posts.get(r["id"], [])
+                        if re.search(r"@" + re.escape(b) + r"(?!\w|\.\w)", p["caption"] or "", re.I)), "")
+            items.append({"brand": b, "post_url": hit})
+        out[r["id"]] = items
+    return out
+
+
 def _sent_messages(db, prospect_id):
     rows = db.execute("""SELECT stage, final_text, sent_at FROM outreach_messages
                          WHERE prospect_id=? AND status='sent' ORDER BY sent_at DESC, id DESC""",
@@ -235,6 +260,7 @@ def build_queue(db):
     pb = get_playbook(db)
     rows = db.execute(ELIGIBLE_SQL.format(extra=""), [pb["min_rating"]]).fetchall()
     ready, waiting = [], []
+    via = found_via(db, rows)
     for r in rows:
         p = dict(r)
         sent = _sent_messages(db, p["id"])
@@ -246,6 +272,7 @@ def build_queue(db):
             "followers": p["followers"] or 0, "profile_url": p["profile_url"] or "",
             "avg_rating": round(p["avg_rating"], 1), "outreach_status": p["outreach_status"],
             "notes": p["notes"], "history": sent[:5], "reply": reply,
+            "found_via": via.get(p["id"], []),
         }
         if stage:
             d = db.execute("""SELECT id, draft, guidance, created_at, status, final_text, send_error

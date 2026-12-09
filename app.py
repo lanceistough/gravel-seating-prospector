@@ -279,7 +279,7 @@ def api_reviewed():
         db = get_db()
         users = db.execute("SELECT id, name, email FROM users ORDER BY created_at").fetchall()
         rows  = db.execute("""
-            SELECT p.username, p.full_name, p.followers, p.profile_url,
+            SELECT p.id AS pid, p.username, p.full_name, p.followers, p.profile_url,
                    p.source_brands_str, p.score, p.bio,
                    m.notes, m.outreach_status, m.address_collected,
                    m.product_sent, m.posted_about_gravel,
@@ -304,6 +304,7 @@ def api_reviewed():
                     "followers": row["followers"] or 0,
                     "profile_url": row["profile_url"] or "",
                     "source_brands_str": row["source_brands_str"] or "",
+                    "_pid": row["pid"],
                     "score": float(row["score"] or 0),
                     "notes": row["notes"] or "",
                     "outreach_status": row["outreach_status"] or "",
@@ -313,8 +314,11 @@ def api_reviewed():
             prospects[u]["ratings"][str(row["user_id"])] = row["rating"]
 
         # Compute average and sort by it
+        via = oa.found_via(db, [{"id": p["_pid"], "source_brands_str": p["source_brands_str"]}
+                                for p in prospects.values()])
         result = []
         for p in prospects.values():
+            p["found_via"] = via.get(p.pop("_pid"), [])
             vals = [v for v in p["ratings"].values() if v]
             p["avg_rating"] = round(sum(vals)/len(vals), 1) if vals else 0
             result.append(p)
@@ -1233,6 +1237,7 @@ tr:hover td{background:#fafafa}
 #o-playbook .o-nums > div{flex:1}
 .o-section-title{font-size:13px;font-weight:700;color:#555;margin:26px 0 10px;text-transform:uppercase;letter-spacing:.4px}
 .o-wait-row{display:flex;justify-content:space-between;font-size:13px;padding:8px 0;border-bottom:1px solid #f3f3f3;color:#555}
+.found-via{font-size:11px;color:#999;margin-top:2px}.found-via a{color:#888;text-decoration:none;border-bottom:1px dotted #ccc}.found-via a:hover{color:#111}
 </style>
 </head><body>
 
@@ -1630,6 +1635,7 @@ function outreachCard(it, i) {
     '<a class="t-handle" href="' + escH(it.profile_url || ('https://instagram.com/' + it.username)) + '" target="_blank">@' + escH(it.username) + '</a>' +
     '<span class="o-stage">' + escH(it.stage_label) + '</span>' +
     '<span class="o-meta">★ ' + it.avg_rating + ' · ' + fmt(it.followers) + ' followers' + (it.outreach_status ? ' · ' + escH(it.outreach_status) : '') + '</span></div>' +
+    foundViaHtml(it.found_via) +
     (it.notes ? '<div class="o-meta" style="margin-bottom:8px">📝 ' + escH(it.notes) + '</div>' : '') +
     (hist ? '<div class="o-history">' + hist + '</div>' : '') +
     (it.reply ? '<div class="o-reply">💬 They replied: ' + escH(it.reply.text) + '</div>' : '') +
@@ -1662,6 +1668,18 @@ async function saveFirstDm() {
     body: JSON.stringify({scripts: {first_dm: text}})});
   document.getElementById('fd-msg').textContent = res.ok ? '✓ Saved' : 'Save failed, try again';
   if (res.ok) { outreachData.first_dm_script = text; outreachData.ready.forEach(it => { if (it.stage === 'first_dm') it.script = text; }); }
+}
+
+function foundViaHtml(list) {
+  if (!list || !list.length) return '';
+  const parts = list.slice(0, 3).map(f => {
+    const b = escH(f.brand);
+    return f.post_url
+      ? '<a href="' + escH(f.post_url) + '" target="_blank" title="Open the post where they tagged @' + b + '">@' + b + '</a>'
+      : '<a href="https://www.instagram.com/' + encodeURIComponent(f.brand) + '/tagged/" target="_blank" title="@' + b + '\u2019s Tagged page">@' + b + '</a>';
+  });
+  const more = list.length > 3 ? ' +' + (list.length - 3) + ' more' : '';
+  return '<div class="found-via">\ud83c\udff7\ufe0f Tagged ' + parts.join(', ') + more + '</div>';
 }
 
 function fillTemplate(tpl, it) {
@@ -2328,6 +2346,7 @@ function renderTable() {
       <td>
         <div class="t-name">${r.full_name||r.username}</div>
         <a class="t-handle" href="${r.profile_url}" target="_blank">@${r.username}</a>
+        ${foundViaHtml(r.found_via)}
       </td>
       <td class="t-followers">${fmt(r.followers)}</td>
       <td>
