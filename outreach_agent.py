@@ -51,7 +51,7 @@ DEFAULT_PLAYBOOK = {
     ),
     "sign_off": "Lance @ Gravel",
     "scripts": {
-        "first_dm": "hey {first name}! been loving your [one specific thing from their posts]. i'm lance from gravel, we make packable travel/camp gear. would love to send you one of our ultrapak blankets, no strings attached. want one?",
+        "first_dm": "dude you're so rad. we're just a small brand from utah trying to get our stuff in the hands of cool people. do you have a good address? would love to send you a little care package.",
         "follow_up": "hey {first name}, bumping this in case it got buried. offer for the blanket still stands, no pressure either way!",
         "address_request": "awesome! what's the best shipping address (and name) to send it to?",
         "address_nudge": "hey! still keen on the blanket? just need a shipping address and we'll get it out this week",
@@ -111,11 +111,17 @@ def init_outreach_tables(db):
                   ON outreach_messages(external_id) WHERE external_id IS NOT NULL AND external_id != ''""")
 
 
+OLD_DEFAULT_FIRST_DMS = {"hey {first name}! been loving your [one specific thing from their posts]. i'm lance from gravel, we make packable travel/camp gear. would love to send you one of our ultrapak blankets, no strings attached. want one?"}
+
+
 def get_playbook(db):
     row = db.execute("SELECT value FROM outreach_settings WHERE key='playbook'").fetchone()
     pb = json.loads(DEFAULT_PLAYBOOK_JSON)
     if row:
         saved = json.loads(row[0])
+        # A first DM still equal to an old built-in default follows the new default.
+        if (saved.get("scripts") or {}).get("first_dm", "").strip() in OLD_DEFAULT_FIRST_DMS:
+            saved["scripts"].pop("first_dm")
         scripts = {**pb["scripts"], **(saved.get("scripts") or {})}
         pb.update(saved)
         pb["scripts"] = scripts
