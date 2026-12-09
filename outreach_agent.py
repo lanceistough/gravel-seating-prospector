@@ -95,6 +95,11 @@ def init_outreach_tables(db):
             sent_at     TIMESTAMP
         );
         CREATE INDEX IF NOT EXISTS idx_outreach_prospect ON outreach_messages(prospect_id, status);
+        CREATE TABLE IF NOT EXISTS history_checks (
+            prospect_id INTEGER PRIMARY KEY REFERENCES prospects(id),
+            checked_at  TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            found       INTEGER DEFAULT 0
+        );
         CREATE TABLE IF NOT EXISTS beeper_chats (
             prospect_id       INTEGER PRIMARY KEY REFERENCES prospects(id),
             chat_id           TEXT NOT NULL,
@@ -261,6 +266,8 @@ def build_queue(db):
     rows = db.execute(ELIGIBLE_SQL.format(extra=""), [pb["min_rating"]]).fetchall()
     ready, waiting = [], []
     via = found_via(db, rows)
+    checked_ids = {r[0] for r in db.execute("SELECT prospect_id FROM history_checks")} | \
+                  {r[0] for r in db.execute("SELECT prospect_id FROM beeper_chats")}
     for r in rows:
         p = dict(r)
         sent = _sent_messages(db, p["id"])
@@ -273,6 +280,7 @@ def build_queue(db):
             "avg_rating": round(p["avg_rating"], 1), "outreach_status": p["outreach_status"],
             "notes": p["notes"], "history": sent[:5], "reply": reply,
             "found_via": via.get(p["id"], []),
+            "history_checked": p["id"] in checked_ids,
         }
         if stage:
             d = db.execute("""SELECT id, draft, guidance, created_at, status, final_text, send_error
@@ -593,9 +601,13 @@ def sync_state(db):
         LEFT JOIN beeper_chats b ON b.prospect_id = m.prospect_id
         WHERE m.status = 'queued' ORDER BY m.id
     """).fetchall()
+    checked = {r[0] for r in db.execute("SELECT prospect_id FROM history_checks")}
+    unchecked = [{"id": r["id"], "username": r["username"]} for r in rows
+                 if r["id"] not in checked and not r["chat_id"]]
     _heartbeat(db)
     db.commit()
-    return {"creators": [dict(r) for r in rows], "queued": [dict(r) for r in queued]}
+    return {"creators": [dict(r) for r in rows], "queued": [dict(r) for r in queued],
+            "history_unchecked": unchecked}
 
 
 def _ts(v):
@@ -708,8 +720,15 @@ def import_history(db, items):
         pid = it.get("prospect_id")
         if not pid or not db.execute("SELECT 1 FROM prospects WHERE id=?", [pid]).fetchone():
             continue
+        msgs = it.get("messages") or []
+        db.execute("""INSERT INTO history_checks (prospect_id, found) VALUES (?, ?)
+                      ON CONFLICT(prospect_id) DO UPDATE SET checked_at=CURRENT_TIMESTAMP,
+                      found=MAX(found, excluded.found)""", [pid, 1 if msgs else 0])
+        out["checked"] = out.get("checked", 0) + 1
+        if not msgs:
+            continue
         db.execute("INSERT OR IGNORE INTO beeper_chats (prospect_id, chat_id) VALUES (?, '')", [pid])
-        r = _import_messages(db, pid, it.get("messages") or [])
+        r = _import_messages(db, pid, msgs)
         out["creators"] += 1
         out["imported"] += r["imported"]
         if it.get("address_received"):

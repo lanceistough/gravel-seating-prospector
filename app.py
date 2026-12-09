@@ -1636,6 +1636,7 @@ function outreachCard(it, i) {
     '<span class="o-stage">' + escH(it.stage_label) + '</span>' +
     '<span class="o-meta">★ ' + it.avg_rating + ' · ' + fmt(it.followers) + ' followers' + (it.outreach_status ? ' · ' + escH(it.outreach_status) : '') + '</span></div>' +
     foundViaHtml(it.found_via) +
+    (it.stage === 'first_dm' && !it.history_checked ? '<div class="o-meta" style="color:#b45309;margin-bottom:6px">\u26a0\ufe0f Not checked for past @gravel DMs yet (the Mac checks new creators overnight).</div>' : '') +
     (it.notes ? '<div class="o-meta" style="margin-bottom:8px">📝 ' + escH(it.notes) + '</div>' : '') +
     (hist ? '<div class="o-history">' + hist + '</div>' : '') +
     (it.reply ? '<div class="o-reply">💬 They replied: ' + escH(it.reply.text) + '</div>' : '') +
@@ -1679,7 +1680,7 @@ function foundViaHtml(list) {
       : '<a href="https://www.instagram.com/' + encodeURIComponent(f.brand) + '/tagged/" target="_blank" title="@' + b + '\u2019s Tagged page">@' + b + '</a>';
   });
   const more = list.length > 3 ? ' +' + (list.length - 3) + ' more' : '';
-  return '<div class="found-via">\ud83c\udff7\ufe0f Tagged ' + parts.join(', ') + more + '</div>';
+  return '<div class="found-via">🏷️ Tagged ' + parts.join(', ') + more + '</div>';
 }
 
 function fillTemplate(tpl, it) {
