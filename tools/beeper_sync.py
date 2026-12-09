@@ -127,6 +127,17 @@ def scan_chats(bp, ig_ids, wanted):
     return found
 
 
+def start_chat(bp, account_id, username):
+    """Instagram chats can't be started from a bare handle: look the person up first and
+    start the chat with their Instagram user ID. Refuses unless exactly one exact match."""
+    hits = [c for c in bp.accounts.contacts.search(account_id, query=username).items
+            if norm(c.username or "") == norm(username)]
+    if len(hits) != 1:
+        raise RuntimeError(f"couldn't find exactly one Instagram account @{username} ({len(hits)} matches)")
+    started = bp.chats.start(account_id=account_id, user={"id": hits[0].id, "username": username})
+    return started.chat_id or started.id
+
+
 def read_messages(bp, chat_id, pages):
     msgs, n = [], 0
     for m in bp.messages.list(chat_id):
@@ -218,8 +229,7 @@ def run(args):
         try:
             chat_id = q.get("chat_id") or chat_map.get(u)
             if not chat_id:
-                started = bp.chats.start(account_id=ig_ids[0], user={"username": u})
-                chat_id = started.chat_id or started.id
+                chat_id = start_chat(bp, ig_ids[0], u)
                 chat_map[u] = chat_id
             if i:
                 time.sleep(SECONDS_BETWEEN_SENDS)
