@@ -645,7 +645,7 @@ CONFIG_PATH = os.path.join(os.path.dirname(__file__), "config.yaml")
 def api_config_get():
     with open(CONFIG_PATH) as f:
         cfg = yaml.safe_load(f)
-    default_statuses = ["contacted","interested","not interested","address requested","shipped","posted"]
+    default_statuses = ["contacted","interested","not interested","address requested","address received","shipped","posted"]
     return jsonify({
         "target_brands":       cfg.get("target_brands", []),
         "min_followers":       cfg.get("min_followers", 300),
@@ -878,6 +878,12 @@ def api_sync_state():
 @sync_auth
 def api_sync_report():
     return jsonify(oa.sync_report(get_db(), request.json or {}))
+
+
+@app.route("/api/sync/history", methods=["POST"])
+@sync_auth
+def api_sync_history():
+    return jsonify(oa.import_history(get_db(), (request.json or {}).get("items") or []))
 
 
 @app.route("/api/outreach/playbook", methods=["GET", "POST"])

@@ -669,6 +669,31 @@ def _import_messages(db, prospect_id, msgs):
 
 
 
+def import_history(db, items):
+    """Past @gravel DM threads read off the phone. Recorded as history (source='beeper', so never
+    training examples); marks creators contacted, or 'address received' if they sent one."""
+    out = {"creators": 0, "imported": 0, "address_received": 0}
+    for it in items:
+        pid = it.get("prospect_id")
+        if not pid or not db.execute("SELECT 1 FROM prospects WHERE id=?", [pid]).fetchone():
+            continue
+        db.execute("INSERT OR IGNORE INTO beeper_chats (prospect_id, chat_id) VALUES (?, '')", [pid])
+        r = _import_messages(db, pid, it.get("messages") or [])
+        out["creators"] += 1
+        out["imported"] += r["imported"]
+        if it.get("address_received"):
+            st = db.execute("SELECT outreach_status FROM prospect_meta WHERE prospect_id=?", [pid]).fetchone()
+            if not st or (st[0] or "").strip().lower() in ("", "not contacted", "contacted", "interested",
+                                                           "address requested"):
+                db.execute("""INSERT INTO prospect_meta (prospect_id, outreach_status, updated_at)
+                              VALUES (?, 'address received', CURRENT_TIMESTAMP)
+                              ON CONFLICT(prospect_id) DO UPDATE SET outreach_status='address received',
+                              updated_at=CURRENT_TIMESTAMP""", [pid])
+                out["address_received"] += 1
+    db.commit()
+    return out
+
+
 # ── Auto-drafting after a rating ─────────────────────────────────────────────
 
 def auto_draft_async(db_path, prospect_id):
