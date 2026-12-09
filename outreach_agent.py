@@ -254,6 +254,29 @@ def found_via(db, rows):
     return out
 
 
+def dm_summary(db, ids):
+    """{prospect_id: {first_sent, last_sent, sent_count, replied, history}} for creators @gravel has DM'd."""
+    out = {}
+    if not ids:
+        return out
+    for i in range(0, len(ids), 500):
+        chunk = list(ids)[i:i + 500]
+        q = ",".join("?" * len(chunk))
+        for r in db.execute(f"""SELECT prospect_id, sent_at, final_text FROM outreach_messages
+                                WHERE status='sent' AND prospect_id IN ({q}) ORDER BY sent_at""", chunk):
+            d = out.setdefault(r["prospect_id"], {"first_sent": r["sent_at"], "sent_count": 0, "replied": False,
+                                                  "history": []})
+            d["last_sent"] = r["sent_at"]
+            d["sent_count"] += 1
+            d["history"] = (d["history"] + [{"sent_at": r["sent_at"], "text": r["final_text"]}])[-3:]
+        for r in db.execute(f"""SELECT prospect_id, last_inbound_at FROM beeper_chats
+                                WHERE last_inbound_at IS NOT NULL AND prospect_id IN ({q})""", chunk):
+            if r["prospect_id"] in out:
+                out[r["prospect_id"]]["replied"] = True
+                out[r["prospect_id"]]["last_reply"] = r["last_inbound_at"]
+    return out
+
+
 def _sent_messages(db, prospect_id):
     rows = db.execute("""SELECT stage, final_text, sent_at FROM outreach_messages
                          WHERE prospect_id=? AND status='sent' ORDER BY sent_at DESC, id DESC""",
@@ -489,7 +512,8 @@ def start_manual(db, username, user_id=None):
                              ORDER BY id DESC LIMIT 1""", [prospect["id"], stage]).fetchone()
     info = {"stage": stage, "stage_label": STAGES[stage]["label"], "script": pb["scripts"].get(stage, ""),
             "full_name": prospect["full_name"] or "", "username": prospect["username"],
-            "beeper_configured": bool(os.environ.get("SYNC_SECRET"))}
+            "beeper_configured": bool(os.environ.get("SYNC_SECRET")),
+            "dm": dm_summary(db, [prospect["id"]]).get(prospect["id"])}
     if existing:
         return {**info, "id": existing["id"], "status": existing["status"],
                 "text": existing["final_text"] or existing["draft"] or "",

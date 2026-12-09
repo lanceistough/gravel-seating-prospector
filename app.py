@@ -316,9 +316,12 @@ def api_reviewed():
         # Compute average and sort by it
         via = oa.found_via(db, [{"id": p["_pid"], "source_brands_str": p["source_brands_str"]}
                                 for p in prospects.values()])
+        dms = oa.dm_summary(db, [p["_pid"] for p in prospects.values()])
         result = []
         for p in prospects.values():
-            p["found_via"] = via.get(p.pop("_pid"), [])
+            pid = p.pop("_pid")
+            p["found_via"] = via.get(pid, [])
+            p["dm"] = dms.get(pid)
             vals = [v for v in p["ratings"].values() if v]
             p["avg_rating"] = round(sum(vals)/len(vals), 1) if vals else 0
             result.append(p)
@@ -1237,6 +1240,7 @@ tr:hover td{background:#fafafa}
 #o-playbook .o-nums > div{flex:1}
 .o-section-title{font-size:13px;font-weight:700;color:#555;margin:26px 0 10px;text-transform:uppercase;letter-spacing:.4px}
 .o-wait-row{display:flex;justify-content:space-between;font-size:13px;padding:8px 0;border-bottom:1px solid #f3f3f3;color:#555}
+.dm-done{font-size:12px;font-weight:700;color:#16a34a;white-space:nowrap}.dm-sub{font-size:11px;color:#888;white-space:nowrap}
 .found-via{font-size:11px;color:#999;margin-top:2px}.found-via a{color:#888;text-decoration:none;border-bottom:1px dotted #ccc}.found-via a:hover{color:#111}
 </style>
 </head><body>
@@ -1305,6 +1309,8 @@ tr:hover td{background:#fafafa}
     <button class="filter-btn" data-min="4" data-max="5" onclick="setFilter(this)">★★★★+</button>
     <button class="filter-btn" data-min="3" data-max="5" onclick="setFilter(this)">★★★+</button>
     <button class="filter-btn" data-min="1" data-max="2" onclick="setFilter(this)">Low</button>
+    <label style="display:flex;align-items:center;gap:6px;font-size:13px;color:#555;margin-left:8px;white-space:nowrap">
+      <input type="checkbox" id="hide-messaged" style="width:auto" onchange="renderTable()"> Hide already messaged</label>
   </div>
   <div class="table-wrap">
     <table>
@@ -1669,6 +1675,28 @@ async function saveFirstDm() {
     body: JSON.stringify({scripts: {first_dm: text}})});
   document.getElementById('fd-msg').textContent = res.ok ? '✓ Saved' : 'Save failed, try again';
   if (res.ok) { outreachData.first_dm_script = text; outreachData.ready.forEach(it => { if (it.stage === 'first_dm') it.script = text; }); }
+}
+
+function shortDate(s) {
+  if (!s) return '';
+  const d = new Date(String(s).replace(' ', 'T'));
+  if (isNaN(d)) return String(s).slice(0, 10);
+  const opts = {month: 'short', day: 'numeric'};
+  if (d.getFullYear() !== new Date().getFullYear()) opts.year = 'numeric';
+  return d.toLocaleDateString(undefined, opts);
+}
+
+function dmCell(r) {
+  const u = escH(r.username);
+  if (!r.dm) {
+    return '<button class="o-btn" style="padding:5px 10px;font-size:12px" data-u="' + u + '" onclick="openRowDm(this.dataset.u, this)">✍️ DM</button>';
+  }
+  const d = r.dm;
+  const st = (r.outreach_status || '').toLowerCase();
+  const tag = st === 'address received' ? '📦 Address received' : (d.replied ? '💬 Replied' : 'No reply yet');
+  return '<div class="dm-done" title="' + d.sent_count + ' message' + (d.sent_count === 1 ? '' : 's') + ' from @gravel">✓ Messaged ' + escH(shortDate(d.first_sent)) + '</div>' +
+    '<div class="dm-sub">' + tag + '</div>' +
+    '<button class="o-btn" style="padding:3px 8px;font-size:11px;margin-top:4px" data-u="' + u + '" onclick="openRowDm(this.dataset.u, this)">View / follow up</button>';
 }
 
 function foundViaHtml(list) {
@@ -2308,6 +2336,7 @@ function renderTable() {
     const rating = parseFloat(r.avg_rating)||0;
     if (rating < filterMin || rating > filterMax) return false;
     if (q && !`${r.full_name} ${r.username}`.toLowerCase().includes(q)) return false;
+    if (document.getElementById('hide-messaged').checked && r.dm) return false;
     return true;
   });
 
@@ -2365,8 +2394,7 @@ function renderTable() {
           onkeydown="if(event.key==='Enter')this.blur()">
       </td>
       <td style="color:#888">${r.score||0}</td>
-      <td><button class="o-btn" style="padding:5px 10px;font-size:12px" data-u="${escH(r.username)}"
-            onclick="openRowDm(this.dataset.u, this)">✍️ DM</button></td>
+      <td>${dmCell(r)}</td>
       <td>
         <button onclick="excludeFromReviewed('${r.username}')"
           style="padding:4px 10px;border:1.5px solid #e0e0e0;border-radius:12px;background:white;
@@ -2393,13 +2421,20 @@ async function openRowDm(username, btn) {
   row.className = 'dm-row';
   const key = 'dm-' + username.replace(/[^a-zA-Z0-9]/g, '_');
   if (!d.ok) {
-    row.innerHTML = '<td colspan="8" style="background:#fafafa"><span class="o-meta">' + escH(d.error) + '</span></td>';
+    const r = (reviewedData || []).find(x => x.username === username) || {};
+    const st = (r.outreach_status || '').toLowerCase();
+    const why = st === 'address received' ? 'They sent their address, so the next step is shipping. Set their status to "shipped" when it goes out.' : d.error;
+    const hist = r.dm ? '<div class="o-history"><div style="font-weight:600;color:#555;margin-bottom:4px">Already messaged by @gravel (' + r.dm.sent_count + ')' + (r.dm.replied ? ' \u00b7 they replied' : '') + '</div>' +
+      r.dm.history.map(h => '<div><span class="o-meta">' + escH(shortDate(h.sent_at)) + ':</span> ' + escH(h.text) + '</div>').join('') + '</div>' : '';
+    row.innerHTML = '<td colspan="8" style="background:#fafafa;padding:12px 14px">' + hist + '<span class="o-meta">' + escH(why) + '</span></td>';
     tr.after(row); return;
   }
   rowDm[username] = d;
   const text = d.text || fillTemplate(d.script, d);
   const queued = d.status === 'queued';
   row.innerHTML = '<td colspan="8" style="background:#fafafa;padding:12px 14px">' +
+    (d.dm ? '<div class="o-history"><div style="font-weight:600;color:#555;margin-bottom:4px">Already messaged by @gravel (' + d.dm.sent_count + ')' + (d.dm.replied ? ' · they replied' : ' · no reply yet') + '</div>' +
+      d.dm.history.map(h => '<div><span class="o-meta">' + escH(shortDate(h.sent_at)) + ':</span> ' + escH(h.text) + '</div>').join('') + '</div>' : '') +
     '<div class="o-meta" style="margin-bottom:6px"><span class="o-stage">' + escH(d.stage_label) + '</span> to @' + escH(username) + '</div>' +
     '<textarea id="' + key + '-text" ' + (queued ? 'disabled ' : '') + 'style="width:100%;min-height:80px;border:1.5px solid #e8e8e8;border-radius:8px;padding:10px 12px;font-size:14px;line-height:1.5;font-family:inherit;resize:vertical;outline:none">' + escH(text) + '</textarea>' +
     '<div class="o-actions">' + (queued ?
