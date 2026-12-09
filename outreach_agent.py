@@ -670,6 +670,10 @@ def _import_messages(db, prospect_id, msgs):
         if same:
             db.execute("UPDATE outreach_messages SET external_id=? WHERE id=?", [ext, same["id"]])
             continue
+        if ext.startswith("phone:") and db.execute(
+                """SELECT 1 FROM outreach_messages WHERE prospect_id=? AND status='sent'
+                   AND TRIM(final_text)=?""", [prospect_id, text]).fetchone():
+            continue   # already have it from Beeper
         prior = db.execute("""SELECT COUNT(*) FROM outreach_messages
                               WHERE prospect_id=? AND status='sent' AND sent_at < ?""",
                            [prospect_id, ts]).fetchone()[0]
@@ -717,6 +721,13 @@ def import_history(db, items):
                               ON CONFLICT(prospect_id) DO UPDATE SET outreach_status='address received',
                               updated_at=CURRENT_TIMESTAMP""", [pid])
                 out["address_received"] += 1
+    # The same message can arrive from Beeper and from the phone with different ids: keep one.
+    cur = db.execute("""DELETE FROM outreach_messages WHERE external_id LIKE 'phone:%' AND EXISTS (
+                            SELECT 1 FROM outreach_messages o WHERE o.prospect_id=outreach_messages.prospect_id
+                            AND o.status='sent' AND o.id != outreach_messages.id
+                            AND (o.external_id IS NULL OR o.external_id NOT LIKE 'phone:%')
+                            AND TRIM(o.final_text)=TRIM(outreach_messages.final_text))""")
+    out["duplicates_removed"] = cur.rowcount
     db.commit()
     return out
 
