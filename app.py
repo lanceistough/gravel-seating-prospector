@@ -887,6 +887,38 @@ def api_sync_report():
     return jsonify(oa.sync_report(get_db(), request.json or {}))
 
 
+@app.route("/api/sync/candidates")
+@sync_auth
+def api_sync_candidates():
+    """Read-only list of rated creators for the Mac helper to plan outreach batches."""
+    db = get_db()
+    rows = db.execute("""
+        SELECT p.id, p.username, p.full_name, p.followers, p.bio, p.source_brands_str,
+               ROUND(AVG(r.rating), 2) AS avg_rating, COUNT(r.rating) AS n_ratings,
+               COALESCE(m.outreach_status, '') AS outreach_status,
+               COALESCE(m.address_collected, '') AS address_collected,
+               COALESCE(m.product_sent, '') AS product_sent,
+               COALESCE(b.chat_id, '') AS chat_id,
+               h.found AS history_found,
+               (SELECT COUNT(*) FROM outreach_messages o WHERE o.prospect_id = p.id) AS app_messages
+        FROM prospects p
+        JOIN ratings r ON r.prospect_id = p.id AND r.rating > 0
+        LEFT JOIN prospect_meta m ON m.prospect_id = p.id
+        LEFT JOIN beeper_chats b ON b.prospect_id = p.id
+        LEFT JOIN history_checks h ON h.prospect_id = p.id
+        WHERE (p.excluded IS NULL OR p.excluded = '')
+        GROUP BY p.id ORDER BY avg_rating DESC, p.score DESC
+    """).fetchall()
+    out = []
+    for r in rows:
+        d = dict(r)
+        d["recent_captions"] = [c[0][:200] for c in db.execute(
+            "SELECT caption FROM posts WHERE prospect_id=? ORDER BY post_timestamp DESC LIMIT 3",
+            [r["id"]])]
+        out.append(d)
+    return jsonify({"creators": out})
+
+
 @app.route("/api/sync/history", methods=["POST"])
 @sync_auth
 def api_sync_history():
