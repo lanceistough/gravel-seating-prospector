@@ -17,6 +17,7 @@ from dotenv import load_dotenv
 from werkzeug.security import generate_password_hash, check_password_hash
 
 import outreach_agent as oa
+import shipping
 
 load_dotenv()
 
@@ -145,6 +146,7 @@ def init_db():
         db.execute("ALTER TABLE prospects ADD COLUMN excluded TEXT DEFAULT ''")
         print("→ Added excluded column to prospects.")
     oa.init_outreach_tables(db)
+    shipping.init_tables(db)
     db.commit()
     db.close()
 
@@ -919,6 +921,73 @@ def api_sync_candidates():
     return jsonify({"creators": out})
 
 
+# ── Shipping (care packages) ─────────────────────────────────────────────────
+
+def _ids_arg():
+    return [int(x) for x in (request.args.get("ids") or "").split(",") if x.strip().isdigit()]
+
+
+@app.route("/api/shipping")
+@login_required
+def api_shipping():
+    return jsonify(shipping.listing(get_db()))
+
+
+@app.route("/api/shipping/config", methods=["POST"])
+@login_required
+def api_shipping_config():
+    return jsonify(shipping.save_config(get_db(), request.json or {}))
+
+
+@app.route("/api/shipping/<int:pid>", methods=["POST"])
+@login_required
+def api_shipping_update(pid):
+    try:
+        return jsonify(shipping.update(get_db(), pid, request.json or {}))
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 404
+
+
+@app.route("/api/shipping/pirateship.csv")
+@login_required
+def api_shipping_csv():
+    from flask import Response
+    return Response(shipping.pirateship_csv(get_db(), _ids_arg()), mimetype="text/csv",
+                    headers={"Content-Disposition": "attachment; filename=gravel-pirateship.csv"})
+
+
+@app.route("/shipping/packing-list")
+@login_required
+def shipping_packing_list():
+    rows = shipping.packing_rows(get_db(), _ids_arg())
+    return render_template_string(PACKING_HTML, rows=rows, today=datetime.now().strftime("%b %d, %Y"))
+
+
+@app.route("/api/sync/addresses", methods=["POST"])
+@sync_auth
+def api_sync_addresses():
+    """Backfill: file addresses that arrived before address detection existed.
+    items: [{username, text, received_at, thank}]"""
+    db = get_db()
+    out = []
+    for it in (request.json or {}).get("items") or []:
+        row = db.execute("SELECT id FROM prospects WHERE username=?", [str(it.get("username", "")).lstrip("@")]).fetchone()
+        if not row:
+            out.append({"username": it.get("username"), "result": "unknown creator"})
+            continue
+        r = shipping.record(db, row["id"], it.get("text", ""), it.get("received_at"), bool(it.get("thank")))
+        db.commit()
+        out.append({"username": it.get("username"), "result": r and {k: r[k] for k in (
+            "status", "name", "city", "state", "country", "note", "thanks_queued")}})
+    return jsonify(out)
+
+
+@app.route("/api/sync/shipping-digest")
+@sync_auth
+def api_sync_shipping_digest():
+    return jsonify(shipping.digest(get_db(), request.args.get("since")))
+
+
 @app.route("/api/sync/history", methods=["POST"])
 @sync_auth
 def api_sync_history():
@@ -1074,6 +1143,32 @@ button:hover{background:#333}
   <div class="link"><a href="/login">Back to sign in</a></div>
 </div>
 </body></html>"""
+
+PACKING_HTML = """<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Packing list · {{ today }}</title>
+<style>
+  body{font-family:-apple-system,Helvetica,Arial,sans-serif;margin:32px;color:#111}
+  h1{font-size:20px;margin:0 0 4px} .sub{color:#777;font-size:13px;margin-bottom:24px}
+  .row{border:1px solid #ddd;border-radius:8px;padding:14px 16px;margin-bottom:12px;page-break-inside:avoid;display:flex;gap:16px}
+  .box{width:22px;height:22px;border:2px solid #111;border-radius:4px;flex:none;margin-top:2px}
+  .who{font-weight:700} .addr{font-size:14px;line-height:1.45;margin:4px 0}
+  .prods{font-size:14px} .prods li{margin:2px 0} .note{font-size:12px;color:#a15c00;margin-top:4px}
+  @media print{body{margin:12px} .noprint{display:none}}
+</style></head><body>
+<button class="noprint" onclick="print()" style="float:right;padding:8px 14px">Print</button>
+<h1>Gravel care packages</h1>
+<div class="sub">{{ rows|length }} to pack · {{ today }}</div>
+{% for r in rows %}
+<div class="row"><div class="box"></div><div>
+  <div class="who">@{{ r.username }}</div>
+  <div class="addr">{{ r.name }}<br>{{ r.address1 }}{% if r.address2 %}<br>{{ r.address2 }}{% endif %}<br>
+    {{ r.city }}{% if r.city %}, {% endif %}{{ r.state }} {{ r.zip }}{% if r.country != 'US' %}<br>{{ r.country }}{% endif %}</div>
+  <ul class="prods">{% for p in r.products %}<li>{{ p }}</li>{% else %}<li><i>No products picked</i></li>{% endfor %}</ul>
+  {% if r.note %}<div class="note">{{ r.note }}</div>{% endif %}
+</div></div>
+{% else %}<p>Nothing selected.</p>{% endfor %}
+</body></html>"""
+
 
 APP_HTML = """<!DOCTYPE html>
 <html><head>
@@ -1274,6 +1369,25 @@ tr:hover td{background:#fafafa}
 .o-wait-row{display:flex;justify-content:space-between;font-size:13px;padding:8px 0;border-bottom:1px solid #f3f3f3;color:#555}
 .dm-done{font-size:12px;font-weight:700;color:#16a34a;white-space:nowrap}.dm-sub{font-size:11px;color:#888;white-space:nowrap}
 .found-via{font-size:11px;color:#999;margin-top:2px}.found-via a{color:#888;text-decoration:none;border-bottom:1px dotted #ccc}.found-via a:hover{color:#111}
+
+  .ship-badge{background:#e11d48;color:#fff;border-radius:99px;font-size:11px;padding:1px 7px;margin-left:4px;vertical-align:1px}
+  .ship-group{margin-bottom:28px}
+  .ship-gh{display:flex;justify-content:space-between;align-items:flex-end;gap:12px;margin-bottom:10px}
+  .ship-card{display:grid;grid-template-columns:minmax(0,1.1fr) minmax(0,1fr) minmax(0,1.2fr);gap:18px;background:#fff;border:1px solid #ececec;border-radius:12px;padding:16px;margin-bottom:10px}
+  .ship-who{display:flex;gap:10px;align-items:flex-start} .ship-who img{width:52px;height:52px;border-radius:8px;object-fit:cover;flex:none}
+  .ship-who a{color:#111;text-decoration:none}
+  .ship-addr{font-size:13.5px;line-height:1.45}
+  .ship-note{background:#fff7e6;color:#8a5300;border-radius:6px;padding:6px 8px;font-size:12px;margin:8px 0}
+  .ship-raw{white-space:pre-wrap;font-size:12px;color:#555;background:#fafafa;border-radius:6px;padding:6px 8px;margin-top:4px}
+  .ship-chk{display:flex;gap:8px;align-items:center;font-size:13.5px;margin:3px 0;cursor:pointer}
+  .ship-chk input{width:auto}
+  .ship-pill{display:inline-block;background:#f1f1f1;border-radius:99px;padding:2px 8px;font-size:12px;margin:2px}
+  .ship-act{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:10px}
+  .ship-in{border:1.5px solid #e8e8e8;border-radius:8px;padding:7px 10px;font-size:13px;font-family:inherit;width:100%;margin:3px 0;outline:none}
+  .ship-act .ship-in{width:180px;margin:0}
+  .ship-lbl{display:block;font-size:12px;font-weight:600;color:#666;margin:10px 0 4px}
+  .ship-ta{width:100%;min-height:60px;border:1.5px solid #e8e8e8;border-radius:8px;padding:8px 10px;font-size:13.5px;font-family:inherit;outline:none;resize:vertical}
+  @media (max-width:760px){.ship-card{grid-template-columns:1fr}}
 </style>
 </head><body>
 
@@ -1282,6 +1396,7 @@ tr:hover td{background:#fafafa}
   <button class="tab-btn {% if tab=='discover' %}active{% endif %}" onclick="showTab('discover')">Discover</button>
   <button class="tab-btn {% if tab=='reviewed' %}active{% endif %}" onclick="showTab('reviewed')">Reviewed</button>
   <button class="tab-btn {% if tab=='outreach' %}active{% endif %}" onclick="showTab('outreach')">Outreach</button>
+  <button class="tab-btn {% if tab=='shipping' %}active{% endif %}" onclick="showTab('shipping')">Shipping <span id="ship-badge" class="ship-badge" style="display:none"></span></button>
   <button class="tab-btn {% if tab=='settings' %}active{% endif %}" onclick="showTab('settings')">Settings</button>
   <button class="tab-btn {% if tab=='analysis' %}active{% endif %}" onclick="showTab('analysis')">Analysis</button>
   <div class="spacer"></div>
@@ -1412,6 +1527,33 @@ tr:hover td{background:#fafafa}
   </div>
   <div id="o-ready"></div>
   <div id="o-waiting"></div>
+</div>
+
+<!-- ── SHIPPING ──────────────────────────────────────────── -->
+<div id="shipping" style="display:none;padding:80px 24px 40px;max-width:980px;margin:0 auto">
+  <div class="o-head">
+    <div>
+      <h2>Shipping</h2>
+      <div class="o-sub">Care packages. Addresses land here automatically when creators send them. Pick what each person gets, then pack and ship.</div>
+    </div>
+    <div style="display:flex;gap:8px">
+      <button class="o-btn" onclick="toggleShipSettings()">⚙️ Products &amp; messages</button>
+      <button class="o-btn" onclick="loadShipping()">↻ Refresh</button>
+    </div>
+  </div>
+  <div id="ship-settings" class="o-card" style="display:none">
+    <label class="ship-lbl">Products you can send (one per line)</label>
+    <textarea id="ship-products" class="ship-ta" style="min-height:90px"></textarea>
+    <label class="ship-lbl">Thank-you DM, sent automatically when a US address comes in</label>
+    <textarea id="ship-thanks" class="ship-ta"></textarea>
+    <label style="display:flex;gap:8px;align-items:center;font-size:13px;color:#444;margin:6px 0 10px">
+      <input type="checkbox" id="ship-auto_thanks" style="width:auto"> Send it automatically</label>
+    <label class="ship-lbl">Check-in DM, sent <span id="ship-days"></span> days after you mark a package shipped</label>
+    <textarea id="ship-checkin" class="ship-ta"></textarea>
+    <div class="o-actions"><button class="o-btn primary" onclick="saveShipSettings()">Save</button><span id="ship-set-msg" class="o-meta"></span></div>
+  </div>
+  <div id="ship-summary" class="o-meta" style="margin:0 0 14px"></div>
+  <div id="ship-list"></div>
 </div>
 
 <!-- ── SETTINGS ──────────────────────────────────────────── -->
@@ -1571,7 +1713,7 @@ let sortCol = 'avg_rating', sortAsc = false;
 let filterMin = 1, filterMax = 5;
 
 // ── Tab switching ──────────────────────────────────────────
-const TABS = ['discover','reviewed','outreach','settings','analysis'];
+const TABS = ['discover','reviewed','outreach','shipping','settings','analysis'];
 function showTab(tab) {
   TABS.forEach(t =>
     document.getElementById(t).style.display = 'none');
@@ -1583,8 +1725,155 @@ function showTab(tab) {
   if (tab==='settings') loadSettings();
   if (tab==='analysis') loadAnalysis();
   if (tab==='outreach') loadOutreach();
+  if (tab==='shipping') loadShipping();
   history.replaceState(null,'','/?tab='+tab);
 }
+
+
+// ── Shipping ───────────────────────────────────────────────
+let shipData = null;
+const SHIP_GROUPS = [
+  ['needs products', '📦 Pick products', 'They sent an address. Tick what goes in their box.'],
+  ['ready', '✅ Ready to pack', 'Print the packing list, buy labels on Pirate Ship, then paste tracking to mark shipped.'],
+  ['on hold', '⏸️ On hold', 'Outside the US. We only ship domestic for now, so nothing was sent to them.'],
+  ['shipped', '🚚 Shipped', 'A check-in DM goes out automatically a while after shipping.'],
+  ['done', '✓ Done', ''],
+];
+
+async function loadShipping() {
+  const res = await fetch('/api/shipping');
+  shipData = await res.json();
+  renderShipping();
+}
+
+function shipBadge() {
+  if (!shipData) return;
+  const n = shipData.shipments.filter(s => s.status==='needs products').length;
+  const b = document.getElementById('ship-badge');
+  b.textContent = n; b.style.display = n ? 'inline-block' : 'none';
+}
+
+function shipAddr(s) {
+  const l3 = [s.city, [s.state, s.zip].filter(Boolean).join(' ')].filter(Boolean).join(', ');
+  return [s.name, s.address1, s.address2, l3, s.country !== 'US' ? s.country : ''].filter(Boolean).map(escH).join('<br>');
+}
+
+function renderShipping() {
+  shipBadge();
+  const S = shipData.shipments, cfg = shipData.config;
+  const counts = {}; S.forEach(s => counts[s.status] = (counts[s.status]||0) + 1);
+  document.getElementById('ship-summary').textContent = S.length ? SHIP_GROUPS.filter(g => counts[g[0]])
+      .map(g => counts[g[0]] + ' ' + g[0]).join(' · ') : 'No addresses yet. They show up here as creators reply.';
+  let html = '';
+  for (const [st, title, sub] of SHIP_GROUPS) {
+    const rows = S.filter(s => s.status === st);
+    if (!rows.length) continue;
+    html += `<div class="ship-group"><div class="ship-gh"><div><b>${title}</b> <span class="o-meta">${rows.length}</span>
+      <div class="o-sub">${sub}</div></div>`;
+    if (st === 'ready') html += `<div style="display:flex;gap:8px">
+        <button class="o-btn" onclick="shipExport('packing')">🖨️ Packing list</button>
+        <button class="o-btn" onclick="shipExport('csv')">⬇️ Pirate Ship file</button></div>`;
+    html += `</div>`;
+    for (const s of rows) {
+      const prods = cfg.products.map(p => `<label class="ship-chk"><input type="checkbox" ${s.products.includes(p)?'checked':''}
+          ${['shipped','done'].includes(st)?'disabled':''} onchange="shipToggle(${s.prospect_id}, this)" value="${escH(p)}"> ${escH(p)}</label>`).join('');
+      const extra = s.products.filter(p => !cfg.products.includes(p)).map(p => `<span class="ship-pill">${escH(p)}</span>`).join('');
+      let actions = '';
+      if (st === 'ready') actions = `<input id="trk-${s.prospect_id}" class="ship-in" placeholder="Tracking number" value="${escH(s.tracking)}">
+          <button class="o-btn primary" onclick="shipMark(${s.prospect_id})">Mark shipped</button>`;
+      if (st === 'shipped') actions = `<span class="o-meta">Shipped ${escH(shortDate(s.shipped_at))}${s.tracking ? ' · ' + escH(s.tracking) : ''}
+          ${s.checkin_queued ? ' · check-in sent' : ''}</span>
+          <button class="o-btn" onclick="shipSet(${s.prospect_id}, {status:'done'})">Done</button>`;
+      if (st === 'on hold') actions = `<button class="o-btn" onclick="shipSet(${s.prospect_id}, {status:'needs products', country:'US'})">Ship it anyway (it's US)</button>
+          <button class="o-btn" onclick="shipSet(${s.prospect_id}, {status:'done'})">Dismiss</button>`;
+      html += `<div class="ship-card">
+        <div class="ship-who">
+          ${s.image ? `<img src="${escH(s.image)}" onerror="this.style.display='none'">` : ''}
+          <div><a href="https://instagram.com/${escH(s.username)}" target="_blank"><b>@${escH(s.username)}</b></a>
+            <div class="o-meta">${(s.followers||0).toLocaleString()} followers${s.avg_rating ? ' · ★' + s.avg_rating : ''}</div>
+            <div class="o-meta" style="margin-top:4px">${escH(s.bio)}</div></div>
+        </div>
+        <div class="ship-addr">
+          <div id="addr-view-${s.prospect_id}">${shipAddr(s)}
+            <div><a href="#" onclick="shipEdit(${s.prospect_id});return false" class="o-meta">Edit address</a></div></div>
+          <div id="addr-edit-${s.prospect_id}" style="display:none"></div>
+          ${s.note ? `<div class="ship-note">${escH(s.note)}</div>` : ''}
+          <details><summary class="o-meta">What they wrote</summary><div class="ship-raw">${escH(s.raw_text)}</div></details>
+        </div>
+        <div class="ship-prods">${prods}${extra}<div class="ship-act">${actions}</div></div>
+      </div>`;
+    }
+    html += `</div>`;
+  }
+  document.getElementById('ship-list').innerHTML = html;
+}
+
+async function shipSet(pid, body) {
+  const r = await fetch('/api/shipping/' + pid, {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body)});
+  if (!r.ok) { alert((await r.json()).error || 'Save failed'); return; }
+  await loadShipping();
+}
+
+function shipToggle(pid, el) {
+  const card = el.closest('.ship-prods');
+  const prods = [...card.querySelectorAll('input[type=checkbox]:checked')].map(i => i.value);
+  const s = shipData.shipments.find(x => x.prospect_id === pid);
+  const extra = s.products.filter(p => !shipData.config.products.includes(p));
+  shipSet(pid, {products: prods.concat(extra)});
+}
+
+function shipMark(pid) {
+  const t = document.getElementById('trk-' + pid).value.trim();
+  if (!t && !confirm('Mark shipped without a tracking number?')) return;
+  shipSet(pid, {tracking: t, status: 'shipped'});
+}
+
+const SHIP_FIELDS = [['name','Name'],['address1','Street'],['address2','Apt / unit'],['city','City'],['state','State'],['zip','ZIP'],['country','Country (2 letters)']];
+function shipEdit(pid) {
+  const s = shipData.shipments.find(x => x.prospect_id === pid);
+  const box = document.getElementById('addr-edit-' + pid);
+  box.innerHTML = SHIP_FIELDS.map(([k,l]) => `<input class="ship-in" data-k="${k}" placeholder="${l}" value="${escH(s[k])}">`).join('') +
+    `<div class="o-actions"><button class="o-btn primary" onclick="shipSaveAddr(${pid})">Save</button>
+     <button class="o-btn" onclick="renderShipping()">Cancel</button></div>`;
+  box.style.display = 'block';
+  document.getElementById('addr-view-' + pid).style.display = 'none';
+}
+function shipSaveAddr(pid) {
+  const body = {};
+  document.querySelectorAll('#addr-edit-' + pid + ' input').forEach(i => body[i.dataset.k] = i.value);
+  shipSet(pid, body);
+}
+
+function shipExport(kind) {
+  const ids = shipData.shipments.filter(s => s.status === 'ready').map(s => s.prospect_id).join(',');
+  window.open(kind === 'csv' ? '/api/shipping/pirateship.csv?ids=' + ids : '/shipping/packing-list?ids=' + ids, '_blank');
+}
+
+function toggleShipSettings() {
+  const el = document.getElementById('ship-settings');
+  const open = el.style.display === 'none';
+  el.style.display = open ? 'block' : 'none';
+  if (open && shipData) {
+    const c = shipData.config;
+    document.getElementById('ship-products').value = c.products.join('\\n');
+    document.getElementById('ship-thanks').value = c.thanks;
+    document.getElementById('ship-checkin').value = c.checkin;
+    document.getElementById('ship-auto_thanks').checked = !!c.auto_thanks;
+    document.getElementById('ship-days').textContent = shipData.checkin_days;
+  }
+}
+async function saveShipSettings() {
+  const body = {
+    products: document.getElementById('ship-products').value.split('\\n').map(x => x.trim()).filter(Boolean),
+    thanks: document.getElementById('ship-thanks').value,
+    checkin: document.getElementById('ship-checkin').value,
+    auto_thanks: document.getElementById('ship-auto_thanks').checked,
+  };
+  const r = await fetch('/api/shipping/config', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body)});
+  document.getElementById('ship-set-msg').textContent = r.ok ? '✓ Saved' : 'Save failed';
+  await loadShipping();
+}
+fetch('/api/shipping').then(r => r.json()).then(d => { shipData = d; shipBadge(); }).catch(() => {});
 
 // ── Outreach ───────────────────────────────────────────────
 let outreachData = null;

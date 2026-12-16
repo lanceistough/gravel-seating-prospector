@@ -344,7 +344,7 @@ Output only the message text, exactly as it should be sent."""
 def learning_filter(pb):
     """SQL condition + args selecting the sent messages the agent may learn from."""
     users = pb.get("learn_from_users") or []
-    cond = "status='sent' AND final_text != '' AND COALESCE(source, '') != 'beeper'"
+    cond = "status='sent' AND final_text != '' AND COALESCE(source, '') NOT IN ('beeper', 'auto')"
     if users:
         cond += f" AND sent_by IN ({','.join('?' * len(users))})"
     return cond, list(users)
@@ -628,6 +628,14 @@ def sync_state(db):
     checked = {r[0] for r in db.execute("SELECT prospect_id FROM history_checks")}
     unchecked = [{"id": r["id"], "username": r["username"]} for r in rows
                  if r["id"] not in checked and not r["chat_id"]]
+    import shipping
+    if shipping.due_checkins(db):
+        queued = db.execute("""
+            SELECT m.id, m.prospect_id, p.username, m.final_text AS text, b.chat_id
+            FROM outreach_messages m JOIN prospects p ON p.id = m.prospect_id
+            LEFT JOIN beeper_chats b ON b.prospect_id = m.prospect_id
+            WHERE m.status = 'queued' ORDER BY m.id
+        """).fetchall()
     _heartbeat(db)
     db.commit()
     return {"creators": [dict(r) for r in rows], "queued": [dict(r) for r in queued],
@@ -641,6 +649,7 @@ def _ts(v):
 def sync_report(db, data):
     """Results from the Mac helper: what it sent, what failed, and chat history it saw."""
     out = {"sent": 0, "failed": 0, "imported": 0, "replies": 0}
+    scans = []
     for s_ in data.get("sent") or []:
         m = db.execute("SELECT created_by, sent_by, prospect_id FROM outreach_messages WHERE id=?",
                        [s_.get("id")]).fetchone()
@@ -666,8 +675,15 @@ def sync_report(db, data):
         r = _import_messages(db, pid, chat.get("messages") or [])
         out["imported"] += r["imported"]
         out["replies"] += r["reply"]
+        if r["new_inbound"]:
+            scans.append((pid, r["new_inbound"]))
     _heartbeat(db, str(data.get("error") or ""))
     db.commit()
+    # New replies might hold a shipping address: check them after the commit, off the request.
+    import shipping
+    path = db.execute("PRAGMA database_list").fetchone()[2]
+    for pid, texts in scans:
+        shipping.scan_inbound(path, pid, texts)
     return out
 
 
@@ -678,7 +694,7 @@ def _upsert_chat(db, prospect_id, chat_id):
 
 
 def _import_messages(db, prospect_id, msgs):
-    res = {"imported": 0, "reply": 0}
+    res = {"imported": 0, "reply": 0, "new_inbound": []}
     msgs = sorted((m for m in msgs if (m.get("text") or "").strip()), key=lambda m: _ts(m.get("timestamp")))
     row = db.execute("SELECT * FROM beeper_chats WHERE prospect_id=?", [prospect_id]).fetchone()
     last_in, last_out = row["last_inbound_at"] or "", row["last_outbound_at"] or ""
@@ -687,6 +703,8 @@ def _import_messages(db, prospect_id, msgs):
         ts, text, ext = _ts(m.get("timestamp")), m["text"].strip(), str(m.get("id") or "")
         if not m.get("is_sender"):
             prev_dir = "in"
+            if ts > (row["last_inbound_at"] or ""):
+                res["new_inbound"].append(text)
             if ts > last_in:
                 last_in = ts
                 db.execute("""UPDATE beeper_chats SET last_inbound_at=?, last_inbound_text=?
