@@ -975,7 +975,11 @@ def api_sync_addresses():
         if not row:
             out.append({"username": it.get("username"), "result": "unknown creator"})
             continue
-        r = shipping.record(db, row["id"], it.get("text", ""), it.get("received_at"), bool(it.get("thank")))
+        parsed = it.get("parsed") if isinstance(it.get("parsed"), dict) else None
+        if parsed:
+            parsed = {"is_address": True, **{k: str(parsed.get(k) or "") for k in shipping._FIELDS}}
+        r = shipping.record(db, row["id"], it.get("text", ""), it.get("received_at"), bool(it.get("thank")),
+                            parsed=parsed)
         db.commit()
         out.append({"username": it.get("username"), "result": r and {k: r[k] for k in (
             "status", "name", "city", "state", "country", "note", "thanks_queued")}})
