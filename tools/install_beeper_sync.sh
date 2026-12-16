@@ -85,6 +85,7 @@ echo "== Installing helper to $HOME_DIR"
 mkdir -p "$HOME_DIR" "$CONF_DIR"
 chmod 700 "$CONF_DIR"
 cp "$HERE/beeper_sync.py" "$HOME_DIR/beeper_sync.py"
+cp "$HERE/shipping_digest.py" "$HOME_DIR/shipping_digest.py"
 if command -v uv >/dev/null; then
   [[ -x "$PY" ]] || uv venv -q -p 3.12 "$HOME_DIR/venv"
   uv pip install -q -p "$PY" "beeper_desktop_api>=6,<7"
