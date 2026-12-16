@@ -18,7 +18,7 @@ import os
 import re
 import threading
 
-STATUSES = ["needs products", "ready", "shipped", "on hold", "done"]
+STATUSES = ["needs products", "ready", "awaiting address", "shipped", "on hold", "done"]
 DEFAULT_PRODUCTS = ["UltraPak™ Everyday Blanket", "Layover™ Travel Blanket",
                     "Explorer PLUS™ Toiletry Bag", "Explorer Slim™ Toiletry Bag"]
 DEFAULT_THANKS = "amazing, thank you!! we'll get it out to you soon 🙌"
@@ -206,12 +206,15 @@ def record(db, prospect_id, text, received_at=None, thank=True, parsed=None):
     if not p.get("is_address"):
         return None
     cur = db.execute("SELECT * FROM shipments WHERE prospect_id=?", [prospect_id]).fetchone()
-    if cur and cur["status"] not in ("needs products", "on hold"):
-        return dict(cur)   # already picked or shipped: leave it alone
+    if cur and cur["status"] not in ("needs products", "on hold", "awaiting address"):
+        return dict(cur)   # already packed or shipped: leave it alone
+    picked = json.loads(cur["products"] or "[]") if cur else []
     country = (p.get("country") or "").upper()
     us = country == "US"
-    status = "needs products" if us else "on hold"
+    status = ("ready" if picked else "needs products") if us else "on hold"
     note = p.get("note") or ""
+    if cur and cur["note"] and cur["status"] == "awaiting address":
+        note = (cur["note"] + " " + note).strip()
     if not country:
         note = ("Couldn't tell which country this is, so nothing was sent. Edit the address and "
                 "click 'Ship it anyway' if it's in the US. " + note).strip()
@@ -263,6 +266,29 @@ def scan_inbound(db_path, prospect_id, texts):
     threading.Thread(target=run, daemon=True).start()
 
 
+def plan(db, prospect_id, products, note=""):
+    """Pick products before the address arrives. The creator waits as 'awaiting address' and
+    moves straight to 'ready' when a US address comes in."""
+    prods = [str(x).strip()[:80] for x in products if str(x).strip()][:20]
+    cfg = get_config(db)
+    missing = [x for x in prods if x not in cfg["products"]]
+    if missing:
+        _set_setting(db, "shipping_products", cfg["products"] + missing)
+    cur = db.execute("SELECT * FROM shipments WHERE prospect_id=?", [prospect_id]).fetchone()
+    if not cur:
+        db.execute("""INSERT INTO shipments (prospect_id, status, products, country, note, picked_at)
+                      VALUES (?, 'awaiting address', ?, '', ?, ?)""",
+                   [prospect_id, json.dumps(prods), note[:500], utcnow()])
+    elif cur["status"] in ("awaiting address", "needs products", "ready"):
+        status = cur["status"] if cur["status"] == "awaiting address" else ("ready" if prods else "needs products")
+        db.execute("""UPDATE shipments SET products=?, status=?, picked_at=?, note=CASE WHEN ?='' THEN note ELSE ? END,
+                      updated_at=CURRENT_TIMESTAMP WHERE prospect_id=?""",
+                   [json.dumps(prods), status, utcnow(), note, note[:500], prospect_id])
+    else:
+        return {"status": cur["status"], "skipped": "already shipped or on hold"}
+    return dict(db.execute("SELECT * FROM shipments WHERE prospect_id=?", [prospect_id]).fetchone())
+
+
 # ── Check-ins ────────────────────────────────────────────────────────────────
 
 def due_checkins(db):
@@ -286,8 +312,8 @@ def listing(db):
         SELECT s.*, p.username, p.full_name, p.followers, p.bio, p.recent_images,
                (SELECT ROUND(AVG(rating), 1) FROM ratings r WHERE r.prospect_id=p.id AND r.rating>0) AS avg_rating
         FROM shipments s JOIN prospects p ON p.id = s.prospect_id
-        ORDER BY CASE s.status WHEN 'needs products' THEN 0 WHEN 'ready' THEN 1 WHEN 'on hold' THEN 2
-                 WHEN 'shipped' THEN 3 ELSE 4 END, s.received_at DESC
+        ORDER BY CASE s.status WHEN 'needs products' THEN 0 WHEN 'ready' THEN 1 WHEN 'awaiting address' THEN 2
+                 WHEN 'on hold' THEN 3 WHEN 'shipped' THEN 4 ELSE 5 END, s.received_at DESC, p.username
     """).fetchall()
     out = []
     for r in rows:
@@ -320,7 +346,7 @@ def update(db, prospect_id, data):
         prods = [str(x)[:80] for x in data["products"]][:20]
         sets.append("products=?")
         args.append(json.dumps(prods))
-        if cur["status"] in ("needs products", "ready"):
+        if cur["status"] in ("needs products", "ready") and cur["address1"]:
             sets += ["status=?", "picked_at=?"]
             args += ["ready" if prods else "needs products", utcnow() if prods else None]
     status = data.get("status")

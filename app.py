@@ -986,6 +986,51 @@ def api_sync_addresses():
     return jsonify(out)
 
 
+@app.route("/api/sync/plan-products", methods=["POST"])
+@sync_auth
+def api_sync_plan_products():
+    """Pick products ahead of the address. items: [{username, products: [...], note}]"""
+    db = get_db()
+    out = []
+    for it in (request.json or {}).get("items") or []:
+        row = db.execute("SELECT id FROM prospects WHERE username=?", [str(it.get("username", "")).lstrip("@")]).fetchone()
+        if not row:
+            out.append({"username": it.get("username"), "result": "unknown creator"})
+            continue
+        r = shipping.plan(db, row["id"], it.get("products") or [], str(it.get("note") or ""))
+        db.commit()
+        out.append({"username": it.get("username"), "status": r.get("status"), "products": r.get("products")})
+    return jsonify(out)
+
+
+@app.route("/api/sync/queue-first-dm", methods=["POST"])
+@sync_auth
+def api_sync_queue_first_dm():
+    """Queue Lance's first DM for one creator, for the Mac helper to send through Beeper.
+    Refuses anyone @gravel has already messaged (Beeper chat, phone history, or app messages)
+    and anyone whose past DMs haven't been checked yet."""
+    db = get_db()
+    u = str((request.json or {}).get("username", "")).lstrip("@")
+    row = db.execute("SELECT id FROM prospects WHERE username=?", [u]).fetchone()
+    if not row:
+        return jsonify({"error": "unknown creator"}), 404
+    pid = row["id"]
+    chat = db.execute("SELECT chat_id FROM beeper_chats WHERE prospect_id=?", [pid]).fetchone()
+    hist = db.execute("SELECT found FROM history_checks WHERE prospect_id=?", [pid]).fetchone()
+    msgs = db.execute("SELECT COUNT(*) FROM outreach_messages WHERE prospect_id=? AND status IN ('sent','queued')",
+                      [pid]).fetchone()[0]
+    if (chat and chat["chat_id"]) or msgs or (hist and hist["found"]):
+        return jsonify({"error": "already messaged"}), 409
+    if not hist:
+        return jsonify({"error": "past DMs not checked yet"}), 409
+    text = oa.get_playbook(db)["scripts"]["first_dm"]
+    db.execute("""INSERT INTO outreach_messages (prospect_id, stage, draft, final_text, status,
+                  created_by, sent_by, source) VALUES (?, 'first_dm', ?, ?, 'queued', 1, 1, 'auto')""",
+               [pid, text, text])
+    db.commit()
+    return jsonify({"queued": u, "text": text})
+
+
 @app.route("/api/sync/shipping-digest")
 @sync_auth
 def api_sync_shipping_digest():
@@ -1739,6 +1784,7 @@ let shipData = null;
 const SHIP_GROUPS = [
   ['needs products', '📦 Pick products', 'They sent an address. Tick what goes in their box.'],
   ['ready', '✅ Ready to pack', 'Print the packing list, buy labels on Pirate Ship, then paste tracking to mark shipped.'],
+  ['awaiting address', '📮 Waiting for an address', "Products picked ahead. They move to Ready to pack as soon as they send a US address."],
   ['on hold', '⏸️ On hold', 'Outside the US. We only ship domestic for now, so nothing was sent to them.'],
   ['shipped', '🚚 Shipped', 'A check-in DM goes out automatically a while after shipping.'],
   ['done', '✓ Done', ''],
