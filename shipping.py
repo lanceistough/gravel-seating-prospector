@@ -130,40 +130,55 @@ def _pattern_parse(text):
     return out
 
 
-PARSE_SYSTEM = """You read Instagram DM replies to a small US brand that asked for a shipping address to send a free care package.
-Return ONLY a JSON object, no prose:
-{"is_address": bool, "name": str, "address1": str, "address2": str, "city": str, "state": str, "zip": str, "country": str, "note": str}
+PARSE_SYSTEM = """You read Instagram DM replies to a small US brand that asked for a shipping address to send a free care package. Pull out the mailing address.
 - is_address: true only if the message contains a mailing address.
-- country: ISO 2-letter code (US, CA, GB, DE...). Infer from the address itself.
+- country: ISO 2-letter code (US, CA, GB, DE...). Infer it from the address itself.
 - state: 2-letter code for US addresses.
 - note: anything the shipper should know, in a few words (e.g. "PO Box for USPS; street address for UPS/FedEx", "mom's house, lives abroad", "away until January"). Empty if nothing.
 - If several addresses are given, use the USPS one in address1/address2 and mention the other in note.
-- Copy names and street lines exactly as written; fix only spacing."""
+- Copy names and street lines as written; fix only spacing and obvious capitalization."""
+
+_FIELDS = ("name", "address1", "address2", "city", "state", "zip", "country", "note")
+ADDRESS_SCHEMA = {
+    "type": "object",
+    "properties": {"is_address": {"type": "boolean"}, **{k: {"type": "string"} for k in _FIELDS}},
+    "required": ["is_address", *_FIELDS],
+    "additionalProperties": False,
+}
 
 
 def parse_address(text):
     if not os.environ.get("ANTHROPIC_API_KEY"):
         return _pattern_parse(text)
+    import anthropic
+    from outreach_agent import MODEL
     try:
-        import anthropic
-        from outreach_agent import MODEL
         resp = anthropic.Anthropic().beta.messages.create(
-            model=MODEL, max_tokens=2000,
-            betas=["server-side-fallback-2026-07-01"], fallbacks="default",
-            output_config={"effort": "low"},
+            model=MODEL,
+            max_tokens=16000,
+            betas=["server-side-fallback-2026-07-01"],
+            fallbacks="default",
+            output_config={"effort": "medium",
+                           "format": {"type": "json_schema", "schema": ADDRESS_SCHEMA}},
             system=PARSE_SYSTEM,
             messages=[{"role": "user", "content": text[:3000]}],
         )
-        raw = "".join(b.text for b in resp.content if b.type == "text")
-        data = json.loads(raw[raw.index("{"): raw.rindex("}") + 1])
-        for k in ("name", "address1", "address2", "city", "state", "zip", "country", "note"):
-            data[k] = str(data.get(k) or "").strip()
-        data["country"] = (data["country"] or "").upper()[:2]
-        return data
+        if resp.stop_reason == "refusal":
+            raise ValueError("Claude declined")
+        data = json.loads(next(b.text for b in resp.content if b.type == "text"))
+    except anthropic.APIStatusError as e:   # keep the API's own words so a failure is diagnosable
+        out = _pattern_parse(text)
+        out["note"] = f"Couldn't parse automatically (API {e.status_code}: {str(e.message)[:160]}). Check it."
+        return out
     except Exception as e:  # never let parsing break the sync
         out = _pattern_parse(text)
-        out["note"] = f"Couldn't parse automatically ({type(e).__name__}): check it."
+        out["note"] = f"Couldn't parse automatically ({type(e).__name__}: {str(e)[:120]}). Check it."
         return out
+    for k in _FIELDS:
+        data[k] = str(data.get(k) or "").strip()
+    data["country"] = data["country"].upper()[:2]
+    data["state"] = data["state"].upper() if data["country"] == "US" else data["state"]
+    return data
 
 
 def _queue_dm(db, prospect_id, stage, text):
