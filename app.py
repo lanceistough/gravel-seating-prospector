@@ -1755,6 +1755,8 @@ tr:hover td{background:#fafafa}
     <textarea id="ship-thanks" class="ship-ta"></textarea>
     <label style="display:flex;gap:8px;align-items:center;font-size:13px;color:#444;margin:6px 0 10px">
       <input type="checkbox" id="ship-auto_thanks" style="width:auto"> Send it automatically</label>
+    <label class="ship-lbl">Tracking DM, sent automatically when Shopify gets a tracking number ({tracking} becomes the tracking link)</label>
+    <textarea id="ship-tracking_msg" class="ship-ta"></textarea>
     <label class="ship-lbl">Check-in DM, sent <span id="ship-days"></span> days after you mark a package shipped</label>
     <textarea id="ship-checkin" class="ship-ta"></textarea>
     <div class="o-actions"><button class="o-btn primary" onclick="saveShipSettings()">Save</button><span id="ship-set-msg" class="o-meta"></span></div>
@@ -2125,7 +2127,7 @@ function renderShipping() {
           `<input id="trk-${s.prospect_id}" class="ship-in" placeholder="Tracking number" value="${escH(s.tracking)}">
           <button class="o-btn primary" onclick="shipMark(${s.prospect_id})">Mark shipped</button>`;
       if (st === 'shipped' || st === 'delivered') actions = `<span class="o-meta">Shipped ${escH(shortDate(s.shipped_at))}${trk ? ' · ' + trk : ''}
-          ${shopOrd ? ' · ' + shopOrd : ''}${s.checkin_queued ? ' · check-in sent' : ''}</span>`;
+          ${shopOrd ? ' · ' + shopOrd : ''}${s.tracking_dm_queued ? ' · tracking DM sent' : ''}${s.checkin_queued ? ' · check-in sent' : ''}</span>`;
       if (st === 'on hold') actions = `<button class="o-btn" onclick="shipSet(${s.prospect_id}, {status:'needs products', country:'US'})">Ship it anyway (it's US)</button>
           <button class="o-btn" onclick="shipSet(${s.prospect_id}, {status:'done'})">Dismiss</button>`;
       html += `<div class="ship-card">
@@ -2227,6 +2229,7 @@ function toggleShipSettings() {
     document.getElementById('ship-products').value = c.products.join('\\n');
     document.getElementById('ship-thanks').value = c.thanks;
     document.getElementById('ship-checkin').value = c.checkin;
+    document.getElementById('ship-tracking_msg').value = c.tracking_msg;
     document.getElementById('ship-auto_thanks').checked = !!c.auto_thanks;
     document.getElementById('ship-days').textContent = shipData.checkin_days;
   }
@@ -2236,6 +2239,7 @@ async function saveShipSettings() {
     products: document.getElementById('ship-products').value.split('\\n').map(x => x.trim()).filter(Boolean),
     thanks: document.getElementById('ship-thanks').value,
     checkin: document.getElementById('ship-checkin').value,
+    tracking_msg: document.getElementById('ship-tracking_msg').value,
     auto_thanks: document.getElementById('ship-auto_thanks').checked,
   };
   const r = await fetch('/api/shipping/config', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body)});

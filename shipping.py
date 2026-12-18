@@ -53,6 +53,7 @@ SHOPIFY_VARIANTS = {n: "gid://shopify/ProductVariant/" + v for n, _, v in CATALO
 SHOPIFY_ALIASES = {t: n for n, t, _ in CATALOG}   # older picks used the plain Shopify title
 DEFAULT_PRODUCTS = list(SHOPIFY_VARIANTS)
 DEFAULT_THANKS = "amazing, thank you!! we'll get it out to you soon 🙌"
+DEFAULT_TRACKING = "it's on the way!! 📦 here's your tracking: {tracking}"
 DEFAULT_CHECKIN = "hey! did the package make it to you ok? hope you love it"
 CHECKIN_DAYS = 10
 
@@ -126,7 +127,7 @@ def init_tables(db):
             if new_p != old_p:
                 db.execute("UPDATE shipments SET products=? WHERE prospect_id=?", [json.dumps(new_p), r[0]])
         _set_setting(db, "shipping_catalog_v3", True)
-    for c in ("shopify_order_id", "shopify_order_name", "tracking_url", "carrier"):
+    for c in ("shopify_order_id", "shopify_order_name", "tracking_url", "carrier", "tracking_dm_queued"):
         if c not in cols:
             db.execute(f"ALTER TABLE shipments ADD COLUMN {c} TEXT DEFAULT ''")
     db.commit()
@@ -148,6 +149,7 @@ def get_config(db):
     return {"products": _setting(db, "shipping_products", DEFAULT_PRODUCTS),
             "thanks": _setting(db, "shipping_thanks", DEFAULT_THANKS),
             "checkin": _setting(db, "shipping_checkin", DEFAULT_CHECKIN),
+            "tracking_msg": _setting(db, "shipping_tracking_msg", DEFAULT_TRACKING),
             "auto_thanks": _setting(db, "shipping_auto_thanks", True)}
 
 
@@ -155,7 +157,7 @@ def save_config(db, data):
     if isinstance(data.get("products"), list):
         prods = [str(p).strip()[:80] for p in data["products"] if str(p).strip()][:20]
         _set_setting(db, "shipping_products", prods)
-    for k in ("thanks", "checkin"):
+    for k in ("thanks", "checkin", "tracking_msg"):
         if k in data and str(data[k]).strip():
             _set_setting(db, "shipping_" + k, str(data[k]).strip()[:1000])
     if "auto_thanks" in data:
@@ -555,6 +557,14 @@ def apply_fulfillment(db, order_id, tracking, tracking_url="", carrier="", shipm
     elif row["status"] in ("ready", "needs products"):
         data["status"] = "shipped"
     update(db, pid, data)
+    # Send the creator their tracking once, the first time Shopify gives us a number.
+    cur = db.execute("SELECT tracking, tracking_url, tracking_dm_queued, country FROM shipments WHERE prospect_id=?",
+                     [pid]).fetchone()
+    if tracking and not cur["tracking_dm_queued"] and (cur["country"] or "US") == "US":
+        link = cur["tracking_url"] or cur["tracking"]
+        text = get_config(db)["tracking_msg"].replace("{tracking}", link)
+        if _queue_dm(db, pid, "shipped", text):
+            db.execute("UPDATE shipments SET tracking_dm_queued=? WHERE prospect_id=?", [utcnow(), pid])
     db.commit()
     return pid
 
