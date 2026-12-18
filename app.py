@@ -2057,6 +2057,8 @@ function renderShipping() {
           ${['shipped','done'].includes(st)?'disabled':''} onchange="shipToggle(${s.prospect_id}, this)" value="${escH(p)}"> ${escH(p)}</label>`).join('');
       const extra = s.products.filter(p => !cfg.products.includes(p)).map(p => `<span class="ship-pill">${escH(p)}</span>`).join('');
       let actions = '';
+      if (st === 'needs products' && s.address1) actions = `<button class="o-btn primary" id="pick-done-${s.prospect_id}" ${s.products.length ? '' : 'disabled'}
+          onclick="shipSet(${s.prospect_id}, {status:'ready'})">Done picking → Ready to pack</button>`;
       if (st === 'ready') actions = `<input id="trk-${s.prospect_id}" class="ship-in" placeholder="Tracking number" value="${escH(s.tracking)}">
           <button class="o-btn primary" onclick="shipMark(${s.prospect_id})">Mark shipped</button>`;
       if (st === 'shipped') actions = `<span class="o-meta">Shipped ${escH(shortDate(s.shipped_at))}${s.tracking ? ' · ' + escH(s.tracking) : ''}
@@ -2096,12 +2098,19 @@ async function shipSet(pid, body) {
   await loadShipping();
 }
 
-function shipToggle(pid, el) {
+async function shipToggle(pid, el) {
   const card = el.closest('.ship-prods');
   const prods = [...card.querySelectorAll('input[type=checkbox]:checked')].map(i => i.value);
   const s = shipData.shipments.find(x => x.prospect_id === pid);
   const extra = s.products.filter(p => !shipData.config.products.includes(p));
-  shipSet(pid, {products: prods.concat(extra)});
+  s.products = prods.concat(extra);
+  // Save quietly so the card stays put while you tick more boxes.
+  const r = await fetch('/api/shipping/' + pid, {method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({products: s.products, keep_status: !(s.status === 'ready' && !s.products.length)})});
+  if (!r.ok) { alert('Save failed, try again'); return; }
+  const b = document.getElementById('pick-done-' + pid);
+  if (b) b.disabled = !s.products.length;
+  if (s.status === 'ready' && !s.products.length) loadShipping();
 }
 
 function shipMark(pid) {

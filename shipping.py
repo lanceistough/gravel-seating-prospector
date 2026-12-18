@@ -366,7 +366,9 @@ def update(db, prospect_id, data):
         prods = [str(x)[:80] for x in data["products"]][:20]
         sets.append("products=?")
         args.append(json.dumps(prods))
-        if cur["status"] in ("needs products", "ready") and cur["address1"]:
+        # While picking (keep_status), ticking boxes only saves; "Done picking" moves them to ready.
+        if cur["status"] in ("needs products", "ready") and cur["address1"] and not data.get("keep_status") \
+                and not (prods and cur["status"] == "ready"):
             sets += ["status=?", "picked_at=?"]
             args += ["ready" if prods else "needs products", utcnow() if prods else None]
     if "trusted" in data:
