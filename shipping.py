@@ -20,8 +20,25 @@ import threading
 
 STATUSES = ["needs products", "ready", "awaiting address", "shipped", "delivered", "posted", "on hold", "done"]
 SENT = ("shipped", "delivered", "posted", "done")
-DEFAULT_PRODUCTS = ["UltraPak™ Everyday Blanket", "Layover™ Travel Blanket",
-                    "Explorer PLUS™ Toiletry Bag", "Explorer Slim™ Toiletry Bag"]
+# "Product — Color" → Shopify variant. The picker groups by the part before " — ".
+SHOPIFY_VARIANTS = {
+    "Layover™ Blanket — Blue": "gid://shopify/ProductVariant/34738409832583",
+    "Layover™ Blanket — Quartz": "gid://shopify/ProductVariant/40463840870535",
+    "Layover™ Blanket — Black": "gid://shopify/ProductVariant/40838411321479",
+    "Layover™ Blanket — Polar": "gid://shopify/ProductVariant/42941322166407",
+    "UltraPak™ Daily Blanket — Black": "gid://shopify/ProductVariant/41758696865927",
+    "UltraPak™ Daily Blanket — Spruce": "gid://shopify/ProductVariant/41758697848967",
+    "UltraPak™ Daily Blanket — Cloudwash": "gid://shopify/ProductVariant/42941328916615",
+    "Explorer PLUS™ Toiletry Bag — Black": "gid://shopify/ProductVariant/39821854605447",
+    "Explorer PLUS™ Toiletry Bag — Glacier": "gid://shopify/ProductVariant/42981665341575",
+    "Beacon Carabiner (AirTag) — Black": "gid://shopify/ProductVariant/43262277943431",
+    "Beacon Carabiner (AirTag) — Orange": "gid://shopify/ProductVariant/43262278238343",
+    "Beacon Carabiner (AirTag) — Blue": "gid://shopify/ProductVariant/43262278271111",
+    "Beacon Carabiner (AirTag) — Weathered Aluminum": "gid://shopify/ProductVariant/43262278303879",
+    "Beacon Carabiner (AirTag) — Brown": "gid://shopify/ProductVariant/43262278336647",
+    "Laptop Case — Glacier": "gid://shopify/ProductVariant/42981662490759",
+}
+DEFAULT_PRODUCTS = list(SHOPIFY_VARIANTS)
 DEFAULT_THANKS = "amazing, thank you!! we'll get it out to you soon 🙌"
 DEFAULT_CHECKIN = "hey! did the package make it to you ok? hope you love it"
 CHECKIN_DAYS = 10
@@ -85,6 +102,13 @@ def init_tables(db):
     if "trusted" not in cols:
         db.execute("ALTER TABLE shipments ADD COLUMN trusted INTEGER DEFAULT 0")
         db.execute("ALTER TABLE shipments ADD COLUMN trusted_at TEXT")
+    if not db.execute("SELECT 1 FROM outreach_settings WHERE key='shipping_catalog_v2'").fetchone():
+        # One-time: swap the old colorless list (and Slim, out of stock) for the Shopify-matched one.
+        _set_setting(db, "shipping_products", DEFAULT_PRODUCTS)
+        _set_setting(db, "shipping_catalog_v2", True)
+    for c in ("shopify_order_id", "shopify_order_name", "tracking_url", "carrier"):
+        if c not in cols:
+            db.execute(f"ALTER TABLE shipments ADD COLUMN {c} TEXT DEFAULT ''")
     db.commit()
 
 
@@ -454,6 +478,65 @@ def packing_rows(db, ids):
         d["products"] = json.loads(d["products"] or "[]")
         out.append(d)
     return out
+
+
+# ── Shopify ──────────────────────────────────────────────────────────────────
+# Each ready box becomes a $0 Shopify order (tagged "seeding"). Lance buys the label in
+# Shopify; Shopify's fulfillment webhook posts the tracking number back here.
+
+def ready_for_shopify(db):
+    rows = db.execute("""SELECT s.*, p.username FROM shipments s JOIN prospects p ON p.id=s.prospect_id
+                         WHERE s.status='ready' ORDER BY p.username""").fetchall()
+    out = []
+    for r in rows:
+        d = dict(r, products=json.loads(r["products"] or "[]"))
+        d["lines"] = [{"product": p, "variant_id": SHOPIFY_VARIANTS.get(p)} for p in d["products"]]
+        d["unmatched"] = [p for p in d["products"] if p not in SHOPIFY_VARIANTS]
+        out.append(d)
+    return out
+
+
+def set_shopify_order(db, prospect_id, order_id, order_name):
+    cur = db.execute("SELECT shopify_order_id FROM shipments WHERE prospect_id=?", [prospect_id]).fetchone()
+    if not cur:
+        raise ValueError("No shipment for this creator.")
+    if cur["shopify_order_id"] and cur["shopify_order_id"] != order_id:
+        raise ValueError("This box already has a Shopify order: " + cur["shopify_order_id"])
+    db.execute("UPDATE shipments SET shopify_order_id=?, shopify_order_name=?, updated_at=CURRENT_TIMESTAMP "
+               "WHERE prospect_id=?", [str(order_id), str(order_name)[:40], prospect_id])
+    db.commit()
+
+
+def _order_key(order_id):
+    s = str(order_id or "")
+    return s.rsplit("/", 1)[-1]
+
+
+def apply_fulfillment(db, order_id, tracking, tracking_url="", carrier="", shipment_status=""):
+    """Shopify fulfillment created/updated → tracking on the card, status shipped (or delivered)."""
+    key = _order_key(order_id)
+    if not key:
+        return None
+    row = None
+    for r in db.execute("SELECT prospect_id, shopify_order_id, status FROM shipments WHERE shopify_order_id != ''"):
+        if _order_key(r["shopify_order_id"]) == key:
+            row = r
+            break
+    if not row:
+        return None
+    pid = row["prospect_id"]
+    db.execute("UPDATE shipments SET tracking_url=?, carrier=? WHERE prospect_id=?",
+               [str(tracking_url or "")[:500], str(carrier or "")[:60], pid])
+    data = {}
+    if tracking:
+        data["tracking"] = tracking
+    if (shipment_status or "").lower() == "delivered" and row["status"] in ("ready", "shipped"):
+        data["status"] = "delivered"
+    elif row["status"] in ("ready", "needs products"):
+        data["status"] = "shipped"
+    update(db, pid, data)
+    db.commit()
+    return pid
 
 
 def digest(db, since=None):

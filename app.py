@@ -1093,6 +1093,57 @@ def _queue_first_dm(username, user_id, source):
     return jsonify({"ok": True, "queued": u, "id": cur.lastrowid, "text": text})
 
 
+def shopify_hook_key():
+    import hashlib
+    return hashlib.sha256((os.environ.get("SYNC_SECRET", "") + ":shopify-hook").encode()).hexdigest()[:40]
+
+
+@app.route("/api/sync/shopify/ready")
+@sync_auth
+def api_sync_shopify_ready():
+    return jsonify({"shipments": shipping.ready_for_shopify(get_db()),
+                    "hook_url": request.host_url.rstrip("/").replace("http://", "https://")
+                                + "/api/shopify/fulfillment?key=" + shopify_hook_key()})
+
+
+@app.route("/api/sync/shopify/order", methods=["POST"])
+@sync_auth
+def api_sync_shopify_order():
+    d = request.json or {}
+    try:
+        shipping.set_shopify_order(get_db(), int(d["prospect_id"]), d["order_id"], d.get("order_name", ""))
+    except (KeyError, ValueError) as e:
+        return jsonify({"error": str(e)}), 400
+    return jsonify({"ok": True})
+
+
+@app.route("/api/sync/shopify/fulfillment", methods=["POST"])
+@sync_auth
+def api_sync_shopify_fulfillment():
+    d = request.json or {}
+    pid = shipping.apply_fulfillment(get_db(), d.get("order_id"), d.get("tracking", ""), d.get("tracking_url", ""),
+                                     d.get("carrier", ""), d.get("shipment_status", ""))
+    return jsonify({"prospect_id": pid})
+
+
+@app.route("/api/shopify/fulfillment", methods=["POST"])
+def api_shopify_fulfillment_hook():
+    """Shopify webhook (fulfillments/create and fulfillments/update)."""
+    if not len(os.environ.get("SYNC_SECRET", "")) >= 24 or \
+            not hmac.compare_digest(shopify_hook_key(), request.args.get("key", "")):
+        return jsonify({"error": "not found"}), 404
+    f = request.get_json(silent=True) or {}
+    nums = f.get("tracking_numbers") or ([f["tracking_number"]] if f.get("tracking_number") else [])
+    urls = f.get("tracking_urls") or ([f["tracking_url"]] if f.get("tracking_url") else [])
+    try:
+        shipping.apply_fulfillment(get_db(), f.get("order_id"), ", ".join(n for n in nums if n),
+                                   urls[0] if urls else "", f.get("tracking_company") or "",
+                                   f.get("shipment_status") or "")
+    except Exception as e:  # never make Shopify retry forever
+        app.logger.warning("shopify hook: %s", e)
+    return jsonify({"ok": True})
+
+
 @app.route("/api/sync/shipping-digest")
 @sync_auth
 def api_sync_shipping_digest():
@@ -1512,6 +1563,8 @@ tr:hover td{background:#fafafa}
   .ship-note{background:#fff7e6;color:#8a5300;border-radius:6px;padding:6px 8px;font-size:12px;margin:8px 0}
   .ship-raw{white-space:pre-wrap;font-size:12px;color:#555;background:#fafafa;border-radius:6px;padding:6px 8px;margin-top:4px}
   .ship-chk{display:flex;gap:8px;align-items:center;font-size:13.5px;margin:3px 0;cursor:pointer}
+  .ship-pg label{display:flex;gap:8px;align-items:center;cursor:pointer}
+  .ship-color{font-size:12.5px;padding:2px 4px;border-radius:6px;border:1px solid #ccc;background:#fff}
   .ship-chk input{width:auto}
   .ship-pill{display:inline-block;background:#f1f1f1;border-radius:99px;padding:2px 8px;font-size:12px;margin:2px}
   .ship-act{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:10px}
@@ -2053,16 +2106,26 @@ function renderShipping() {
         <button class="o-btn" onclick="shipExport('csv')">⬇️ Pirate Ship file</button></div>`;
     html += fold ? `</summary>` : `</div>`;
     for (const s of rows) {
-      const prods = cfg.products.map(p => `<label class="ship-chk"><input type="checkbox" ${s.products.includes(p)?'checked':''}
-          ${['shipped','done'].includes(st)?'disabled':''} onchange="shipToggle(${s.prospect_id}, this)" value="${escH(p)}"> ${escH(p)}</label>`).join('');
-      const extra = s.products.filter(p => !cfg.products.includes(p)).map(p => `<span class="ship-pill">${escH(p)}</span>`).join('');
+      const lock = ['shipped','delivered','posted','done'].includes(st) ? 'disabled' : '';
+      const prods = shipGroups(cfg.products).map(g => {
+        const chosen = s.products.find(p => g.opts.includes(p));
+        const sel = g.opts.length > 1 ? `<select class="ship-color" ${lock} onchange="shipToggle(${s.prospect_id}, this)">` +
+            g.opts.map(o => `<option value="${escH(o)}" ${o === chosen ? 'selected' : ''}>${escH(o.split(' — ')[1] || o)}</option>`).join('') + `</select>` : '';
+        return `<span class="ship-chk ship-pg"><label><input type="checkbox" ${chosen?'checked':''} ${lock}
+          onchange="shipToggle(${s.prospect_id}, this)" value="${escH(g.opts[0])}"> ${escH(g.base)}${g.opts.length === 1 && g.opts[0].includes(' — ') ? ' — ' + escH(g.opts[0].split(' — ')[1]) : ''}</label> ${sel}</span>`;
+      }).join('');
+      const extra = s.products.filter(p => !cfg.products.includes(p)).map(p => lock ? `<span class="ship-pill">${escH(p)}</span>` :
+          `<span class="ship-pill" title="Not in the product list, so it can't go on the Shopify order. Untick or re-pick it.">⚠️ ${escH(p)} <a href="#" onclick="shipDrop(${s.prospect_id}, ${escH(JSON.stringify(p))});return false">✕</a></span>`).join('');
       let actions = '';
       if (st === 'needs products' && s.address1) actions = `<button class="o-btn primary" id="pick-done-${s.prospect_id}" ${s.products.length ? '' : 'disabled'}
           onclick="shipSet(${s.prospect_id}, {status:'ready'})">Done picking → Ready to pack</button>`;
-      if (st === 'ready') actions = `<input id="trk-${s.prospect_id}" class="ship-in" placeholder="Tracking number" value="${escH(s.tracking)}">
+      const shopOrd = s.shopify_order_id ? `<a class="o-meta" target="_blank" href="https://admin.shopify.com/store/workbygravel/orders/${escH(String(s.shopify_order_id).split('/').pop())}">Shopify ${escH(s.shopify_order_name||'order')}</a>` : '';
+      const trk = s.tracking ? (s.tracking_url ? `<a target="_blank" href="${escH(s.tracking_url)}">${escH(s.tracking)}</a>` : escH(s.tracking)) : '';
+      if (st === 'ready') actions = (s.shopify_order_id ? `<span class="o-meta">${shopOrd} · buy the label in Shopify and tracking fills in here</span> ` : '') +
+          `<input id="trk-${s.prospect_id}" class="ship-in" placeholder="Tracking number" value="${escH(s.tracking)}">
           <button class="o-btn primary" onclick="shipMark(${s.prospect_id})">Mark shipped</button>`;
-      if (st === 'shipped') actions = `<span class="o-meta">Shipped ${escH(shortDate(s.shipped_at))}${s.tracking ? ' · ' + escH(s.tracking) : ''}
-          ${s.checkin_queued ? ' · check-in sent' : ''}</span>`;
+      if (st === 'shipped' || st === 'delivered') actions = `<span class="o-meta">Shipped ${escH(shortDate(s.shipped_at))}${trk ? ' · ' + trk : ''}
+          ${shopOrd ? ' · ' + shopOrd : ''}${s.checkin_queued ? ' · check-in sent' : ''}</span>`;
       if (st === 'on hold') actions = `<button class="o-btn" onclick="shipSet(${s.prospect_id}, {status:'needs products', country:'US'})">Ship it anyway (it's US)</button>
           <button class="o-btn" onclick="shipSet(${s.prospect_id}, {status:'done'})">Dismiss</button>`;
       html += `<div class="ship-card">
@@ -2098,9 +2161,24 @@ async function shipSet(pid, body) {
   await loadShipping();
 }
 
+function shipGroups(list) {
+  const out = [];
+  for (const p of list) {
+    const base = p.split(' — ')[0];
+    let g = out.find(x => x.base === base);
+    if (!g) { g = {base, opts: []}; out.push(g); }
+    g.opts.push(p);
+  }
+  return out;
+}
+async function shipDrop(pid, name) {
+  const s = shipData.shipments.find(x => x.prospect_id === pid);
+  shipSet(pid, {products: s.products.filter(p => p !== name), keep_status: true});
+}
 async function shipToggle(pid, el) {
   const card = el.closest('.ship-prods');
-  const prods = [...card.querySelectorAll('input[type=checkbox]:checked')].map(i => i.value);
+  const prods = [...card.querySelectorAll('.ship-pg')].filter(g => g.querySelector('input[type=checkbox]').checked)
+      .map(g => { const c = g.querySelector('select'); return c ? c.value : g.querySelector('input').value; });
   const s = shipData.shipments.find(x => x.prospect_id === pid);
   const extra = s.products.filter(p => !shipData.config.products.includes(p));
   s.products = prods.concat(extra);
