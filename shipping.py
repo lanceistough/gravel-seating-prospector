@@ -41,6 +41,7 @@ CATALOG = [
     ("Beacon Carabiner (AirTag) — Weathered Aluminum", "Beacon Carabiner Weathered Aluminum", "43262278303879"),
     ("Beacon Carabiner (AirTag) — Brown", "Beacon Carabiner Brown", "43262278336647"),
     ("Laptop Case — Glacier", "Laptop Case Glacier", "42981662490759"),
+    ("Laptop Case — Black", "Laptop Case Black", "40167572635783"),
     ("Cap — Trail", "Trail Cap", "43057506353287"),
     ("Cap — Mono", "Mono Cap", "43057504485511"),
     ("Cap — Stack", "Stack Cap", "43057497866375"),
@@ -127,6 +128,13 @@ def init_tables(db):
             if new_p != old_p:
                 db.execute("UPDATE shipments SET products=? WHERE prospect_id=?", [json.dumps(new_p), r[0]])
         _set_setting(db, "shipping_catalog_v3", True)
+    if not db.execute("SELECT 1 FROM outreach_settings WHERE key='shipping_catalog_v4'").fetchone():
+        cur_list = _setting(db, "shipping_products", DEFAULT_PRODUCTS)
+        if "Laptop Case — Black" not in cur_list:
+            i = cur_list.index("Laptop Case — Glacier") + 1 if "Laptop Case — Glacier" in cur_list else len(cur_list)
+            cur_list.insert(i, "Laptop Case — Black")
+            _set_setting(db, "shipping_products", cur_list)
+        _set_setting(db, "shipping_catalog_v4", True)
     for c in ("shopify_order_id", "shopify_order_name", "tracking_url", "carrier", "tracking_dm_queued"):
         if c not in cols:
             db.execute(f"ALTER TABLE shipments ADD COLUMN {c} TEXT DEFAULT ''")
