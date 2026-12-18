@@ -948,6 +948,16 @@ def api_shipping_update(pid):
         return jsonify({"error": str(e)}), 404
 
 
+@app.route("/api/shipping/drop", methods=["POST"])
+@login_required
+def api_shipping_drop():
+    d = request.json or {}
+    try:
+        return jsonify(shipping.send_drop(get_db(), [int(x) for x in d.get("ids") or []], d.get("products") or []))
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+
+
 @app.route("/api/shipping/pirateship.csv")
 @login_required
 def api_shipping_csv():
@@ -1437,6 +1447,10 @@ tr:hover td{background:#fafafa}
   .ship-lbl{display:block;font-size:12px;font-weight:600;color:#666;margin:10px 0 4px}
   .ship-ta{width:100%;min-height:60px;border:1.5px solid #e8e8e8;border-radius:8px;padding:8px 10px;font-size:13.5px;font-family:inherit;outline:none;resize:vertical}
   @media (max-width:760px){.ship-card{grid-template-columns:1fr}}
+  .ship-stage{border:1.5px solid #e8e8e8;border-radius:8px;padding:5px 8px;font-size:13px;background:#fff;width:auto}
+  .ship-star.on{background:#fef3c7;border-color:#f59e0b}
+  details.ship-group > summary{list-style:none}
+  details.ship-group > summary::-webkit-details-marker{display:none}
 </style>
 </head><body>
 
@@ -1445,7 +1459,8 @@ tr:hover td{background:#fafafa}
   <button class="tab-btn {% if tab=='discover' %}active{% endif %}" onclick="showTab('discover')">Discover</button>
   <button class="tab-btn {% if tab=='reviewed' %}active{% endif %}" onclick="showTab('reviewed')">Reviewed</button>
   <button class="tab-btn {% if tab=='outreach' %}active{% endif %}" onclick="showTab('outreach')">Outreach</button>
-  <button class="tab-btn {% if tab=='shipping' %}active{% endif %}" onclick="showTab('shipping')">Shipping <span id="ship-badge" class="ship-badge" style="display:none"></span></button>
+  <button class="tab-btn {% if tab=='shipping' %}active{% endif %}" onclick="showTab('shipping')">Addresses <span id="ship-badge" class="ship-badge" style="display:none"></span></button>
+  <button class="tab-btn {% if tab=='partners' %}active{% endif %}" onclick="showTab('partners')">Partners</button>
   <button class="tab-btn {% if tab=='settings' %}active{% endif %}" onclick="showTab('settings')">Settings</button>
   <button class="tab-btn {% if tab=='analysis' %}active{% endif %}" onclick="showTab('analysis')">Analysis</button>
   <div class="spacer"></div>
@@ -1582,8 +1597,8 @@ tr:hover td{background:#fafafa}
 <div id="shipping" style="display:none;padding:80px 24px 40px;max-width:980px;margin:0 auto">
   <div class="o-head">
     <div>
-      <h2>Shipping</h2>
-      <div class="o-sub">Care packages. Addresses land here automatically when creators send them. Pick what each person gets, then pack and ship.</div>
+      <h2>Addresses</h2>
+      <div class="o-sub">Everyone who sent an address lands here automatically. Pick what they get, pack and ship, and move them along with the stage dropdown. Star the ones you click with to make them Trusted Partners.</div>
     </div>
     <div style="display:flex;gap:8px">
       <button class="o-btn" onclick="toggleShipSettings()">⚙️ Products &amp; messages</button>
@@ -1603,6 +1618,27 @@ tr:hover td{background:#fafafa}
   </div>
   <div id="ship-summary" class="o-meta" style="margin:0 0 14px"></div>
   <div id="ship-list"></div>
+</div>
+
+<!-- ── TRUSTED PARTNERS ──────────────────────────────────── -->
+<div id="partners" style="display:none;padding:80px 24px 40px;max-width:980px;margin:0 auto">
+  <div class="o-head">
+    <div>
+      <h2>Trusted Partners</h2>
+      <div class="o-sub">The creators you're actually homies with. When there's a new product to push, pick it here and send it to all of them in one go. Their address is already on file.</div>
+    </div>
+    <div style="display:flex;gap:8px"><button class="o-btn" onclick="loadPartners()">↻ Refresh</button></div>
+  </div>
+  <div id="pt-drop" class="o-card" style="display:none">
+    <b>Send a drop</b>
+    <div class="o-sub" style="margin:2px 0 10px">Tick the products, then send. Everyone selected below goes back to <b>Ready to pack</b> on the Addresses tab with these products, and their last package is saved to their history. No DM is sent.</div>
+    <div id="pt-prods"></div>
+    <input id="pt-extra" class="ship-in" placeholder="Something not on the list? Type it here" style="max-width:360px">
+    <div class="o-actions"><button class="o-btn primary" onclick="sendDrop()">Send to selected partners</button>
+      <span id="pt-msg" class="o-meta"></span></div>
+  </div>
+  <div id="pt-bar" class="o-meta" style="margin:0 0 12px"></div>
+  <div id="pt-list"></div>
 </div>
 
 <!-- ── SETTINGS ──────────────────────────────────────────── -->
@@ -1762,7 +1798,7 @@ let sortCol = 'avg_rating', sortAsc = false;
 let filterMin = 1, filterMax = 5;
 
 // ── Tab switching ──────────────────────────────────────────
-const TABS = ['discover','reviewed','outreach','shipping','settings','analysis'];
+const TABS = ['discover','reviewed','outreach','shipping','partners','settings','analysis'];
 function showTab(tab) {
   TABS.forEach(t =>
     document.getElementById(t).style.display = 'none');
@@ -1775,6 +1811,7 @@ function showTab(tab) {
   if (tab==='analysis') loadAnalysis();
   if (tab==='outreach') loadOutreach();
   if (tab==='shipping') loadShipping();
+  if (tab==='partners') loadPartners();
   history.replaceState(null,'','/?tab='+tab);
 }
 
@@ -1784,11 +1821,29 @@ let shipData = null;
 const SHIP_GROUPS = [
   ['needs products', '📦 Pick products', 'They sent an address. Tick what goes in their box.'],
   ['ready', '✅ Ready to pack', 'Print the packing list, buy labels on Pirate Ship, then paste tracking to mark shipped.'],
-  ['awaiting address', '📮 Waiting for an address', "Products picked ahead. They move to Ready to pack as soon as they send a US address."],
-  ['on hold', '⏸️ On hold', 'Outside the US. We only ship domestic for now, so nothing was sent to them.'],
   ['shipped', '🚚 Shipped', 'A check-in DM goes out automatically a while after shipping.'],
-  ['done', '✓ Done', ''],
+  ['delivered', '📬 Delivered', 'They have it. Waiting to see if they post.'],
+  ['posted', '📸 Posted', 'They posted about it.'],
+  ['on hold', '⏸️ On hold', 'Outside the US. We only ship domestic for now, so nothing was sent to them.'],
+  ['done', '✓ Done', 'Nothing more to do.'],
+  ['awaiting address', '📮 Waiting for an address', "DM'd with products picked ahead. They move up to Ready to pack as soon as they send a US address."],
 ];
+const SHIP_STAGE = {'needs products':'Not shipped: pick products', 'ready':'Not shipped: ready to pack', 'shipped':'Shipped',
+  'delivered':'Delivered', 'posted':'Posted about it', 'on hold':'On hold', 'done':'Done', 'awaiting address':'Waiting for address'};
+function shipStageSel(s) {
+  return `<select class="ship-stage" onchange="shipStage(${s.prospect_id}, this)">` + SHIP_GROUPS.map(g =>
+    `<option value="${g[0]}" ${g[0]===s.status?'selected':''}>${SHIP_STAGE[g[0]]}</option>`).join('') + `</select>`;
+}
+function shipStage(pid, el) {
+  const s = shipData.shipments.find(x => x.prospect_id === pid);
+  const body = {status: el.value};
+  if (el.value === 'shipped' && !s.shipped_at) {
+    const t = prompt('Tracking number? (leave blank if none)', s.tracking || '');
+    if (t === null) { el.value = s.status; return; }
+    body.tracking = t.trim();
+  }
+  shipSet(pid, body);
+}
 
 async function loadShipping() {
   const res = await fetch('/api/shipping');
@@ -1818,12 +1873,14 @@ function renderShipping() {
   for (const [st, title, sub] of SHIP_GROUPS) {
     const rows = S.filter(s => s.status === st);
     if (!rows.length) continue;
-    html += `<div class="ship-group"><div class="ship-gh"><div><b>${title}</b> <span class="o-meta">${rows.length}</span>
+    const fold = st === 'awaiting address' || st === 'done';
+    html += (fold ? `<details class="ship-group"><summary class="ship-gh" style="cursor:pointer">` : `<div class="ship-group"><div class="ship-gh">`) +
+      `<div><b>${title}</b> <span class="o-meta">${rows.length}</span>
       <div class="o-sub">${sub}</div></div>`;
     if (st === 'ready') html += `<div style="display:flex;gap:8px">
         <button class="o-btn" onclick="shipExport('packing')">🖨️ Packing list</button>
         <button class="o-btn" onclick="shipExport('csv')">⬇️ Pirate Ship file</button></div>`;
-    html += `</div>`;
+    html += fold ? `</summary>` : `</div>`;
     for (const s of rows) {
       const prods = cfg.products.map(p => `<label class="ship-chk"><input type="checkbox" ${s.products.includes(p)?'checked':''}
           ${['shipped','done'].includes(st)?'disabled':''} onchange="shipToggle(${s.prospect_id}, this)" value="${escH(p)}"> ${escH(p)}</label>`).join('');
@@ -1832,8 +1889,7 @@ function renderShipping() {
       if (st === 'ready') actions = `<input id="trk-${s.prospect_id}" class="ship-in" placeholder="Tracking number" value="${escH(s.tracking)}">
           <button class="o-btn primary" onclick="shipMark(${s.prospect_id})">Mark shipped</button>`;
       if (st === 'shipped') actions = `<span class="o-meta">Shipped ${escH(shortDate(s.shipped_at))}${s.tracking ? ' · ' + escH(s.tracking) : ''}
-          ${s.checkin_queued ? ' · check-in sent' : ''}</span>
-          <button class="o-btn" onclick="shipSet(${s.prospect_id}, {status:'done'})">Done</button>`;
+          ${s.checkin_queued ? ' · check-in sent' : ''}</span>`;
       if (st === 'on hold') actions = `<button class="o-btn" onclick="shipSet(${s.prospect_id}, {status:'needs products', country:'US'})">Ship it anyway (it's US)</button>
           <button class="o-btn" onclick="shipSet(${s.prospect_id}, {status:'done'})">Dismiss</button>`;
       html += `<div class="ship-card">
@@ -1841,7 +1897,11 @@ function renderShipping() {
           ${s.image ? `<img src="${escH(s.image)}" onerror="this.style.display='none'">` : ''}
           <div><a href="https://instagram.com/${escH(s.username)}" target="_blank"><b>@${escH(s.username)}</b></a>
             <div class="o-meta">${(s.followers||0).toLocaleString()} followers${s.avg_rating ? ' · ★' + s.avg_rating : ''}</div>
-            <div class="o-meta" style="margin-top:4px">${escH(s.bio)}</div></div>
+            <div class="o-meta" style="margin-top:4px">${escH(s.bio)}</div>
+            <div class="ship-act">${shipStageSel(s)}
+              ${s.address1 ? `<button class="o-btn ship-star ${s.trusted?'on':''}" onclick="shipSet(${s.prospect_id}, {trusted: ${s.trusted?'false':'true'}})"
+                 title="Trusted Partners get new product drops">${s.trusted ? '⭐ Trusted partner' : '☆ Make trusted partner'}</button>` : ''}</div>
+            ${s.history && s.history.length ? `<div class="o-meta" style="margin-top:6px">Sent before: ${s.history.map(h => escH(h.products.join(', ')) + ' (' + escH(shortDate(h.shipped_at)) + ')').join('; ')}</div>` : ''}</div>
         </div>
         <div class="ship-addr">
           <div id="addr-view-${s.prospect_id}">${shipAddr(s)}
@@ -1853,7 +1913,7 @@ function renderShipping() {
         <div class="ship-prods">${prods}${extra}<div class="ship-act">${actions}</div></div>
       </div>`;
     }
-    html += `</div>`;
+    html += fold ? `</details>` : `</div>`;
   }
   document.getElementById('ship-list').innerHTML = html;
 }
@@ -1924,6 +1984,70 @@ async function saveShipSettings() {
   await loadShipping();
 }
 fetch('/api/shipping').then(r => r.json()).then(d => { shipData = d; shipBadge(); }).catch(() => {});
+
+// ── Trusted Partners ───────────────────────────────────────
+const ptSel = new Set();
+async function loadPartners() {
+  const res = await fetch('/api/shipping');
+  shipData = await res.json();
+  shipBadge();
+  renderPartners();
+}
+function renderPartners() {
+  const P = shipData.shipments.filter(s => s.trusted);
+  const list = document.getElementById('pt-list');
+  document.getElementById('pt-drop').style.display = P.length ? 'block' : 'none';
+  if (!P.length) {
+    document.getElementById('pt-bar').textContent = '';
+    list.innerHTML = `<div class="o-card o-sub">No trusted partners yet. On the Addresses tab, hit <b>☆ Make trusted partner</b> on anyone you click with.</div>`;
+    return;
+  }
+  [...ptSel].forEach(id => { if (!P.some(s => s.prospect_id === id)) ptSel.delete(id); });
+  document.getElementById('pt-prods').innerHTML = shipData.config.products.map(p =>
+    `<label class="ship-chk"><input type="checkbox" class="pt-prod" value="${escH(p)}"> ${escH(p)}</label>`).join('');
+  const all = P.every(s => ptSel.has(s.prospect_id));
+  document.getElementById('pt-bar').innerHTML = `<label class="ship-chk" style="display:inline-flex"><input type="checkbox" ${all?'checked':''}
+      onchange="ptAll(this.checked)"> Select all ${P.length}</label> <span id="pt-count">${ptSel.size} selected</span>`;
+  list.innerHTML = P.map(s => {
+    const where = [s.city, s.state].filter(Boolean).join(', ') || s.country;
+    const sends = (s.history || []).length + (['shipped','delivered','posted','done'].includes(s.status) ? 1 : 0);
+    const now = ['needs products','ready'].includes(s.status) ? `<span class="ship-pill">In the next box: ${escH(s.products.join(', ') || 'nothing picked')}</span>` : '';
+    const past = [...(['shipped','delivered','posted','done'].includes(s.status) ? [{products: s.products, shipped_at: s.shipped_at}] : []), ...(s.history || [])];
+    return `<div class="ship-card pt-card">
+      <div class="ship-who"><input type="checkbox" class="pt-pick" style="width:auto" ${ptSel.has(s.prospect_id)?'checked':''}
+          onchange="ptPick(${s.prospect_id}, this.checked)">
+        ${s.image ? `<img src="${escH(s.image)}" onerror="this.style.display='none'">` : ''}
+        <div><a href="https://instagram.com/${escH(s.username)}" target="_blank"><b>@${escH(s.username)}</b></a>
+          <div class="o-meta">${(s.followers||0).toLocaleString()} followers${s.avg_rating ? ' · ★' + s.avg_rating : ''} · ${escH(where)}</div>
+          <div class="o-meta">Stage: ${escH(SHIP_STAGE[s.status] || s.status)}</div></div></div>
+      <div class="o-meta">${sends} package${sends===1?'':'s'} sent${past.length ? ':<br>' + past.map(h => escH(h.products.join(', ')) + (h.shipped_at ? ' (' + escH(shortDate(h.shipped_at)) + ')' : '')).join('<br>') : ''}</div>
+      <div>${now}<div class="ship-act"><button class="o-btn" onclick="ptRemove(${s.prospect_id})">Remove from partners</button></div></div>
+    </div>`;
+  }).join('');
+}
+function ptPick(id, on) { on ? ptSel.add(id) : ptSel.delete(id); renderPartners(); }
+function ptAll(on) { shipData.shipments.filter(s => s.trusted).forEach(s => on ? ptSel.add(s.prospect_id) : ptSel.delete(s.prospect_id)); renderPartners(); }
+async function ptRemove(id) {
+  if (!confirm('Remove from Trusted Partners? They stay on the Addresses tab.')) return;
+  await fetch('/api/shipping/' + id, {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({trusted:false})});
+  ptSel.delete(id); loadPartners();
+}
+async function sendDrop() {
+  const prods = [...document.querySelectorAll('.pt-prod:checked')].map(i => i.value);
+  const extra = document.getElementById('pt-extra').value.trim();
+  if (extra) prods.push(extra);
+  const msg = document.getElementById('pt-msg');
+  if (!prods.length) { msg.textContent = 'Pick at least one product.'; return; }
+  if (!ptSel.size) { msg.textContent = 'Select at least one partner.'; return; }
+  if (!confirm(`Send ${prods.join(', ')} to ${ptSel.size} partner${ptSel.size===1?'':'s'}? They'll move to Ready to pack.`)) return;
+  const r = await fetch('/api/shipping/drop', {method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({ids: [...ptSel], products: prods})});
+  const d = await r.json();
+  if (!r.ok) { msg.textContent = d.error || 'Failed'; return; }
+  msg.textContent = `✓ ${d.added.length} added to Ready to pack` + (d.skipped.length ? ` · skipped ${d.skipped.map(x => (x.username ? '@' + x.username : 'one') + ' (' + x.why + ')').join(', ')}` : '');
+  ptSel.clear(); document.getElementById('pt-extra').value = '';
+  await loadPartners();
+}
 
 // ── Outreach ───────────────────────────────────────────────
 let outreachData = null;

@@ -18,7 +18,8 @@ import os
 import re
 import threading
 
-STATUSES = ["needs products", "ready", "awaiting address", "shipped", "on hold", "done"]
+STATUSES = ["needs products", "ready", "awaiting address", "shipped", "delivered", "posted", "on hold", "done"]
+SENT = ("shipped", "delivered", "posted", "done")
 DEFAULT_PRODUCTS = ["UltraPak™ Everyday Blanket", "Layover™ Travel Blanket",
                     "Explorer PLUS™ Toiletry Bag", "Explorer Slim™ Toiletry Bag"]
 DEFAULT_THANKS = "amazing, thank you!! we'll get it out to you soon 🙌"
@@ -70,7 +71,21 @@ def init_tables(db):
             created_at    TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
             updated_at    TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         );
+        CREATE TABLE IF NOT EXISTS shipment_history (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            prospect_id INTEGER REFERENCES prospects(id),
+            products    TEXT DEFAULT '[]',
+            tracking    TEXT DEFAULT '',
+            status      TEXT DEFAULT '',
+            shipped_at  TEXT,
+            archived_at TEXT
+        );
     """)
+    cols = {r[1] for r in db.execute("PRAGMA table_info(shipments)")}
+    if "trusted" not in cols:
+        db.execute("ALTER TABLE shipments ADD COLUMN trusted INTEGER DEFAULT 0")
+        db.execute("ALTER TABLE shipments ADD COLUMN trusted_at TEXT")
+    db.commit()
 
 
 # ── Settings ──────────────────────────────────────────────────────────────────
@@ -312,8 +327,7 @@ def listing(db):
         SELECT s.*, p.username, p.full_name, p.followers, p.bio, p.recent_images,
                (SELECT ROUND(AVG(rating), 1) FROM ratings r WHERE r.prospect_id=p.id AND r.rating>0) AS avg_rating
         FROM shipments s JOIN prospects p ON p.id = s.prospect_id
-        ORDER BY CASE s.status WHEN 'needs products' THEN 0 WHEN 'ready' THEN 1 WHEN 'awaiting address' THEN 2
-                 WHEN 'on hold' THEN 3 WHEN 'shipped' THEN 4 ELSE 5 END, s.received_at DESC, p.username
+        ORDER BY s.received_at DESC, p.username
     """).fetchall()
     out = []
     for r in rows:
@@ -322,6 +336,9 @@ def listing(db):
         imgs = json.loads(d.pop("recent_images") or "[]")
         d["image"] = imgs[0] if imgs else ""
         d["bio"] = (d["bio"] or "")[:160]
+        d["history"] = [dict(h, products=json.loads(h["products"] or "[]")) for h in db.execute(
+            "SELECT products, tracking, shipped_at FROM shipment_history WHERE prospect_id=? ORDER BY id DESC",
+            [d["prospect_id"]])]
         out.append(d)
     return {"shipments": out, "config": get_config(db), "checkin_days": CHECKIN_DAYS,
             "statuses": STATUSES}
@@ -349,11 +366,15 @@ def update(db, prospect_id, data):
         if cur["status"] in ("needs products", "ready") and cur["address1"]:
             sets += ["status=?", "picked_at=?"]
             args += ["ready" if prods else "needs products", utcnow() if prods else None]
+    if "trusted" in data:
+        t = 1 if data["trusted"] else 0
+        sets += ["trusted=?", "trusted_at=?"]
+        args += [t, utcnow() if t else None]
     status = data.get("status")
     if status in STATUSES:
         sets.append("status=?")
         args.append(status)
-        if status == "shipped" and not cur["shipped_at"]:
+        if status in SENT and status != "done" and not cur["shipped_at"]:
             sets.append("shipped_at=?")
             args.append(utcnow())
             _set_status(db, prospect_id, "shipped")
@@ -364,6 +385,38 @@ def update(db, prospect_id, data):
                    args + [prospect_id])
         db.commit()
     return dict(db.execute("SELECT * FROM shipments WHERE prospect_id=?", [prospect_id]).fetchone())
+
+
+def send_drop(db, prospect_ids, products):
+    """Send new products to trusted partners. Their last package moves to history and the
+    creator goes back to 'Ready to pack' with the new products, same address."""
+    prods = [str(x).strip()[:80] for x in products if str(x).strip()][:20]
+    if not prods:
+        raise ValueError("Pick at least one product.")
+    done, skipped = [], []
+    for pid in prospect_ids:
+        cur = db.execute("SELECT s.*, p.username FROM shipments s JOIN prospects p ON p.id=s.prospect_id "
+                         "WHERE s.prospect_id=?", [pid]).fetchone()
+        if not cur or not cur["address1"]:
+            skipped.append({"prospect_id": pid, "why": "no address on file"}); continue
+        if cur["status"] == "on hold":
+            skipped.append({"username": cur["username"], "why": "outside the US"}); continue
+        if cur["status"] in SENT:
+            db.execute("""INSERT INTO shipment_history (prospect_id, products, tracking, status, shipped_at, archived_at)
+                          VALUES (?,?,?,?,?,?)""", [pid, cur["products"], cur["tracking"], cur["status"],
+                                                     cur["shipped_at"], utcnow()])
+            new = prods
+            db.execute("""UPDATE shipments SET products=?, status='ready', tracking='', shipped_at=NULL,
+                          checkin_queued=NULL, picked_at=?, updated_at=CURRENT_TIMESTAMP WHERE prospect_id=?""",
+                       [json.dumps(new), utcnow(), pid])
+        else:   # hasn't shipped yet: add to the box that's going out
+            new = json.loads(cur["products"] or "[]")
+            new += [x for x in prods if x not in new]
+            db.execute("""UPDATE shipments SET products=?, status='ready', picked_at=?, updated_at=CURRENT_TIMESTAMP
+                          WHERE prospect_id=?""", [json.dumps(new), utcnow(), pid])
+        done.append(cur["username"])
+    db.commit()
+    return {"added": done, "skipped": skipped}
 
 
 def _rows_for(db, ids):
