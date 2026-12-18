@@ -59,7 +59,10 @@ DEFAULT_PLAYBOOK = {
         "shipped": "your ultrapak is on the way! hope it earns a spot in the pack. let me know what you think once it lands",
         "thank_you": "just saw your post with the blanket, thank you so much! really means a lot to a small team like ours",
     },
-    "auto_draft": False,   # off = you write DMs yourself; the agent only drafts when asked
+    "auto_draft": False,
+    # On = the stock first DM goes out by itself (through Beeper) to every creator rated
+    # min_rating or higher, once their old DMs have been checked and show no past contact.
+    "auto_first_dm": False,   # off = you write DMs yourself; the agent only drafts when asked
     "min_rating": 4,
     "nudge_days": 5,
     "max_followups": 2,
@@ -148,6 +151,8 @@ def save_playbook(db, data):
                 pb["scripts"][stage] = str(data["scripts"][stage])[:4000]
     if "auto_draft" in data:
         pb["auto_draft"] = bool(data["auto_draft"])
+    if "auto_first_dm" in data:
+        pb["auto_first_dm"] = bool(data["auto_first_dm"])
     if isinstance(data.get("learn_from_users"), list):
         pb["learn_from_users"] = sorted({int(x) for x in data["learn_from_users"] if str(x).isdigit()})
     for k, lo, hi in (("min_rating", 1, 5), ("nudge_days", 1, 60), ("max_followups", 0, 5)):
@@ -605,9 +610,50 @@ def _heartbeat(db, error=""):
                [json.dumps({"at": utcnow(), "error": error[:300]})])
 
 
+AUTO_QUEUE_MAX = 5   # keep only a few auto DMs waiting at once; the Mac sends 5 per run, 40 a day
+
+
+def auto_queue_first_dms(db, pb):
+    """Queue the stock first DM for creators who qualify. Never anyone @gravel has messaged
+    (Beeper chat, phone history, any app message incl. skipped), never unchecked creators,
+    never 'not interested'. Highest rated first."""
+    if not pb.get("auto_first_dm"):
+        return 0
+    text = (pb["scripts"].get("first_dm") or "").strip()
+    if not text:
+        return 0
+    waiting = db.execute("""SELECT COUNT(*) FROM outreach_messages
+                            WHERE status='queued' AND source='auto-stock'""").fetchone()[0]
+    room = AUTO_QUEUE_MAX - waiting
+    if room <= 0:
+        return 0
+    rows = db.execute("""
+        SELECT p.id FROM prospects p
+        JOIN ratings r ON r.prospect_id = p.id AND r.rating > 0
+        JOIN history_checks h ON h.prospect_id = p.id AND (h.found IS NULL OR h.found = 0)
+        LEFT JOIN prospect_meta m ON m.prospect_id = p.id
+        WHERE (p.excluded IS NULL OR p.excluded = '')
+          AND LOWER(COALESCE(m.outreach_status, '')) NOT LIKE '%not interested%'
+          AND p.id NOT IN (SELECT prospect_id FROM beeper_chats WHERE chat_id IS NOT NULL AND chat_id != '')
+          AND p.id NOT IN (SELECT prospect_id FROM outreach_messages WHERE status != 'draft')
+          AND p.id NOT IN (SELECT prospect_id FROM shipments)
+        GROUP BY p.id HAVING AVG(r.rating) >= ?
+        ORDER BY AVG(r.rating) DESC, MAX(p.score) DESC LIMIT ?""", [pb["min_rating"], room]).fetchall()
+    for r in rows:
+        db.execute("DELETE FROM outreach_messages WHERE prospect_id=? AND status='draft' AND stage='first_dm'", [r[0]])
+        db.execute("""INSERT INTO outreach_messages (prospect_id, stage, draft, final_text, status,
+                      created_by, sent_by, source) VALUES (?, 'first_dm', ?, ?, 'queued', 1, 1, 'auto-stock')""",
+                   [r[0], text, text])
+    return len(rows)
+
+
 def sync_state(db):
     """What the Mac helper needs: creators to watch (with known chat IDs) and messages to send."""
     pb = get_playbook(db)
+    try:
+        auto_queue_first_dms(db, pb)
+    except Exception:
+        db.rollback()
     rows = db.execute("""
         SELECT p.id, p.username, b.chat_id
         FROM prospects p

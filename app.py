@@ -955,6 +955,14 @@ def api_pipeline():
     return jsonify(pipeline.compute(get_db()))
 
 
+@app.route("/api/sync/auto-dm", methods=["POST"])
+@sync_auth
+def api_sync_auto_dm():
+    d = request.json or {}
+    pb = oa.save_playbook(get_db(), {k: d[k] for k in ("auto_first_dm", "min_rating") if k in d})
+    return jsonify({"auto_first_dm": pb["auto_first_dm"], "min_rating": pb["min_rating"]})
+
+
 @app.route("/api/sync/pipeline")
 @sync_auth
 def api_sync_pipeline():
@@ -1523,7 +1531,6 @@ tr:hover td{background:#fafafa}
   <button class="tab-btn {% if tab=='pipeline' %}active{% endif %}" onclick="showTab('pipeline')">Pipeline <span id="pipe-badge" class="ship-badge" style="display:none"></span></button>
   <button class="tab-btn {% if tab=='discover' %}active{% endif %}" onclick="showTab('discover')">Discover</button>
   <button class="tab-btn {% if tab=='reviewed' %}active{% endif %}" onclick="showTab('reviewed')">Reviewed</button>
-  <button class="tab-btn {% if tab=='outreach' %}active{% endif %}" onclick="showTab('outreach')">Outreach</button>
   <button class="tab-btn {% if tab=='shipping' %}active{% endif %}" onclick="showTab('shipping')">Addresses <span id="ship-badge" class="ship-badge" style="display:none"></span></button>
   <button class="tab-btn {% if tab=='partners' %}active{% endif %}" onclick="showTab('partners')">Partners</button>
   <button class="tab-btn {% if tab=='settings' %}active{% endif %}" onclick="showTab('settings')">Settings</button>
@@ -1606,7 +1613,7 @@ tr:hover td{background:#fafafa}
 </div>
 
 <!-- ── OUTREACH ───────────────────────────────────────────── -->
-<div id="outreach">
+<div id="outreach" style="display:none">
   <div class="o-head">
     <div>
       <h2>Outreach</h2>
@@ -1727,6 +1734,19 @@ tr:hover td{background:#fafafa}
 <div id="settings" style="display:none;padding:80px 24px 40px;max-width:680px;margin:0 auto">
   <h2 style="font-size:20px;font-weight:700;margin-bottom:6px">Settings</h2>
   <p style="font-size:14px;color:#888;margin-bottom:32px">Changes save automatically and apply to the next scrape.</p>
+
+  <div class="settings-section">
+    <div class="settings-label">Auto DM</div>
+    <div class="settings-desc">Sends your first DM by itself through Beeper to every creator rated at or above the minimum. It only goes to people the Mac has checked for old @gravel DMs and found none, never to anyone already messaged, and at most 40 a day.</div>
+    <label style="display:flex;align-items:center;gap:8px;font-size:14px;margin:8px 0 12px">
+      <input id="ad-on" type="checkbox" style="width:auto"> Auto-send the first DM
+    </label>
+    <label style="font-size:13px;color:#555">Minimum team rating <input id="ad-min" type="number" min="1" max="5" style="width:70px;margin-left:6px"></label>
+    <textarea id="ad-text" style="width:100%;min-height:90px;margin-top:12px;border:1.5px solid #e8e8e8;border-radius:8px;padding:10px 12px;font-size:14px;line-height:1.5;font-family:inherit;resize:vertical"></textarea>
+    <div style="display:flex;gap:10px;align-items:center;margin-top:10px">
+      <button class="o-btn primary" onclick="saveAutoDm()">Save</button><span id="ad-msg" class="o-meta"></span>
+    </div>
+  </div>
 
   <div class="settings-section">
     <div class="settings-label">Brands to scrape</div>
@@ -1880,8 +1900,9 @@ let sortCol = 'avg_rating', sortAsc = false;
 let filterMin = 1, filterMax = 5;
 
 // ── Tab switching ──────────────────────────────────────────
-const TABS = ['pipeline','discover','reviewed','outreach','shipping','partners','settings','analysis'];
+const TABS = ['pipeline','discover','reviewed','shipping','partners','settings','analysis'];
 function showTab(tab) {
+  if (!TABS.includes(tab)) tab = tab === 'outreach' ? 'reviewed' : 'pipeline';
   TABS.forEach(t =>
     document.getElementById(t).style.display = 'none');
   document.getElementById(tab).style.display = tab==='discover' ? 'flex' : 'block';
@@ -1891,7 +1912,6 @@ function showTab(tab) {
   if (tab==='reviewed') loadReviewed();
   if (tab==='settings') loadSettings();
   if (tab==='analysis') loadAnalysis();
-  if (tab==='outreach') loadOutreach();
   if (tab==='shipping') loadShipping();
   if (tab==='partners') loadPartners();
   if (tab==='pipeline') loadPipeline();
@@ -2508,7 +2528,24 @@ async function savePlaybook() {
 // ── Settings ───────────────────────────────────────────────
 let configData = {};
 
+async function loadAutoDm() {
+  const r = await fetch('/api/outreach/playbook');
+  if (!r.ok) return;
+  const pb = (await r.json()).playbook;
+  document.getElementById('ad-on').checked = !!pb.auto_first_dm;
+  document.getElementById('ad-min').value = pb.min_rating;
+  document.getElementById('ad-text').value = pb.scripts.first_dm || '';
+}
+async function saveAutoDm() {
+  const res = await fetch('/api/outreach/playbook', {method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({auto_first_dm: document.getElementById('ad-on').checked,
+      min_rating: document.getElementById('ad-min').value,
+      scripts: {first_dm: document.getElementById('ad-text').value}})});
+  document.getElementById('ad-msg').textContent = res.ok ? '✓ Saved' : 'Save failed, try again';
+}
+
 async function loadSettings() {
+  loadAutoDm();
   const res = await fetch('/api/config');
   configData = await res.json();
   document.getElementById('min_followers').value       = configData.min_followers;
