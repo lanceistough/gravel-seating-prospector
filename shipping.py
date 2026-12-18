@@ -325,7 +325,10 @@ def due_checkins(db):
 def listing(db):
     rows = db.execute("""
         SELECT s.*, p.username, p.full_name, p.followers, p.bio, p.recent_images,
-               (SELECT ROUND(AVG(rating), 1) FROM ratings r WHERE r.prospect_id=p.id AND r.rating>0) AS avg_rating
+               (SELECT ROUND(AVG(rating), 1) FROM ratings r WHERE r.prospect_id=p.id AND r.rating>0) AS avg_rating,
+               (SELECT GROUP_CONCAT(COALESCE(NULLIF(u.name, ''), u.email) || ' ' || r.rating, ', ')
+                  FROM ratings r JOIN users u ON u.id = r.user_id
+                  WHERE r.prospect_id=p.id AND r.rating>0) AS rated_by
         FROM shipments s JOIN prospects p ON p.id = s.prospect_id
         ORDER BY s.received_at DESC, p.username
     """).fetchall()

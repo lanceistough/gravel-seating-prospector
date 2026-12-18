@@ -1478,6 +1478,7 @@ tr:hover td{background:#fafafa}
 .stage-shipped,.stage-delivered{background:#dcfce7;color:#166534}
 .stage-posted,.stage-partner{background:#fef9c3;color:#854d0e}
 .stage-on_hold{background:#fde2e2;color:#9b1c1c}
+.ship-rate{display:inline-block;margin:3px 0 2px;font-size:12px;font-weight:700;padding:2px 9px;border-radius:20px;background:#fef3c7;color:#92400e}
 .o-stage{font-size:11px;font-weight:600;padding:3px 9px;border-radius:20px;background:#eef2ff;color:#3346a8}
 .o-meta{font-size:12px;color:#999}
 .o-card textarea{width:100%;min-height:84px;border:1.5px solid #e8e8e8;border-radius:8px;
@@ -2066,7 +2067,8 @@ function renderShipping() {
         <div class="ship-who">
           ${s.image ? `<img src="${escH(s.image)}" onerror="this.style.display='none'">` : ''}
           <div><a href="https://instagram.com/${escH(s.username)}" target="_blank"><b>@${escH(s.username)}</b></a>
-            <div class="o-meta">${(s.followers||0).toLocaleString()} followers${s.avg_rating ? ' · ★' + s.avg_rating : ''}</div>
+            ${s.avg_rating ? `<span class="ship-rate" title="${escH(s.rated_by||'')}">★ ${s.avg_rating}</span><span class="o-meta"> ${escH(s.rated_by||'')}</span>` : '<span class="o-meta">Not rated</span>'}
+            <div class="o-meta">${(s.followers||0).toLocaleString()} followers</div>
             <div class="o-meta" style="margin-top:4px">${escH(s.bio)}</div>
             <div class="ship-act">${shipStageSel(s)}
               ${s.address1 ? `<button class="o-btn ship-star ${s.trusted?'on':''}" onclick="shipSet(${s.prospect_id}, {trusted: ${s.trusted?'false':'true'}})"
