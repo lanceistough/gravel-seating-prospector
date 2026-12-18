@@ -20,24 +20,37 @@ import threading
 
 STATUSES = ["needs products", "ready", "awaiting address", "shipped", "delivered", "posted", "on hold", "done"]
 SENT = ("shipped", "delivered", "posted", "done")
-# "Product — Color" → Shopify variant. The picker groups by the part before " — ".
-SHOPIFY_VARIANTS = {
-    "Layover™ Blanket — Blue": "gid://shopify/ProductVariant/34738409832583",
-    "Layover™ Blanket — Quartz": "gid://shopify/ProductVariant/40463840870535",
-    "Layover™ Blanket — Black": "gid://shopify/ProductVariant/40838411321479",
-    "Layover™ Blanket — Polar": "gid://shopify/ProductVariant/42941322166407",
-    "UltraPak™ Daily Blanket — Black": "gid://shopify/ProductVariant/41758696865927",
-    "UltraPak™ Daily Blanket — Spruce": "gid://shopify/ProductVariant/41758697848967",
-    "UltraPak™ Daily Blanket — Cloudwash": "gid://shopify/ProductVariant/42941328916615",
-    "Explorer PLUS™ Toiletry Bag — Black": "gid://shopify/ProductVariant/39821854605447",
-    "Explorer PLUS™ Toiletry Bag — Glacier": "gid://shopify/ProductVariant/42981665341575",
-    "Beacon Carabiner (AirTag) — Black": "gid://shopify/ProductVariant/43262277943431",
-    "Beacon Carabiner (AirTag) — Orange": "gid://shopify/ProductVariant/43262278238343",
-    "Beacon Carabiner (AirTag) — Blue": "gid://shopify/ProductVariant/43262278271111",
-    "Beacon Carabiner (AirTag) — Weathered Aluminum": "gid://shopify/ProductVariant/43262278303879",
-    "Beacon Carabiner (AirTag) — Brown": "gid://shopify/ProductVariant/43262278336647",
-    "Laptop Case — Glacier": "gid://shopify/ProductVariant/42981662490759",
-}
+# (picker name, Shopify product title, variant). The picker groups by the part before " — ".
+CATALOG = [
+    ("Summit Plus Toiletry Bag — Black Ash", "Summit Plus Toiletry Bag Black Ash", "46469828182151"),
+    ("Summit Plus Toiletry Bag — Lake", "Summit Plus Toiletry Bag Lake", "46469830443143"),
+    ("Summit Plus Toiletry Bag — Fern", "Summit Plus Toiletry Bag Fern", "46469832638599"),
+    ("UltraPak™ Daily Blanket — Lavender", "UltraPak™ Daily Blanket Lavender", "44579610296455"),
+    ("UltraPak™ Daily Blanket — Cloudwash", "UltraPak™ Daily Blanket Cloudwash", "42941328916615"),
+    ("UltraPak™ Daily Blanket — Spruce", "UltraPak™ Daily Blanket Spruce", "41758697848967"),
+    ("UltraPak™ Daily Blanket — Black", "UltraPak™ Daily Blanket Black", "41758696865927"),
+    ("Layover™ Blanket — Blue", "Layover™ Blanket Blue", "34738409832583"),
+    ("Layover™ Blanket — Quartz", "Layover™ Blanket Quartz", "40463840870535"),
+    ("Layover™ Blanket — Black", "Layover™ Blanket Black", "40838411321479"),
+    ("Layover™ Blanket — Polar", "Layover™ Blanket Polar", "42941322166407"),
+    ("Explorer PLUS™ Toiletry Bag — Black", "Explorer Plus™ Toiletry Bag", "39821854605447"),
+    ("Explorer PLUS™ Toiletry Bag — Glacier", "Explorer PLUS™ Toiletry Bag Glacier", "42981665341575"),
+    ("Beacon Carabiner (AirTag) — Black", "Beacon Carabiner Black", "43262277943431"),
+    ("Beacon Carabiner (AirTag) — Orange", "Beacon Carabiner Orange", "43262278238343"),
+    ("Beacon Carabiner (AirTag) — Blue", "Beacon Carabiner Blue", "43262278271111"),
+    ("Beacon Carabiner (AirTag) — Weathered Aluminum", "Beacon Carabiner Weathered Aluminum", "43262278303879"),
+    ("Beacon Carabiner (AirTag) — Brown", "Beacon Carabiner Brown", "43262278336647"),
+    ("Laptop Case — Glacier", "Laptop Case Glacier", "42981662490759"),
+    ("Cap — Trail", "Trail Cap", "43057506353287"),
+    ("Cap — Mono", "Mono Cap", "43057504485511"),
+    ("Cap — Stack", "Stack Cap", "43057497866375"),
+    ("Cap — Stamp", "Stamp Cap", "43057501929607"),
+    ("Cap — Globe (Red)", "Globe Cap", "44016672342151"),
+    ("Cap — Lock Up (Amber)", "Lock Up Cap", "44024090099847"),
+    ("Cap — Mark (Green)", "Mark Cap", "44066882420871"),
+]
+SHOPIFY_VARIANTS = {n: "gid://shopify/ProductVariant/" + v for n, _, v in CATALOG}
+SHOPIFY_ALIASES = {t: n for n, t, _ in CATALOG}   # older picks used the plain Shopify title
 DEFAULT_PRODUCTS = list(SHOPIFY_VARIANTS)
 DEFAULT_THANKS = "amazing, thank you!! we'll get it out to you soon 🙌"
 DEFAULT_CHECKIN = "hey! did the package make it to you ok? hope you love it"
@@ -102,10 +115,17 @@ def init_tables(db):
     if "trusted" not in cols:
         db.execute("ALTER TABLE shipments ADD COLUMN trusted INTEGER DEFAULT 0")
         db.execute("ALTER TABLE shipments ADD COLUMN trusted_at TEXT")
-    if not db.execute("SELECT 1 FROM outreach_settings WHERE key='shipping_catalog_v2'").fetchone():
-        # One-time: swap the old colorless list (and Slim, out of stock) for the Shopify-matched one.
+    if not db.execute("SELECT 1 FROM outreach_settings WHERE key='shipping_catalog_v3'").fetchone():
+        # One-time: swap the old colorless list (and Slim, out of stock) for the Shopify-matched one,
+        # and rename picks on boxes that haven't gone out to the new names.
         _set_setting(db, "shipping_products", DEFAULT_PRODUCTS)
-        _set_setting(db, "shipping_catalog_v2", True)
+        for r in db.execute("SELECT prospect_id, products FROM shipments WHERE status IN "
+                            "('needs products','ready','awaiting address','on hold')").fetchall():
+            old_p = json.loads(r[1] or "[]")
+            new_p = [SHOPIFY_ALIASES.get(x, x) for x in old_p]
+            if new_p != old_p:
+                db.execute("UPDATE shipments SET products=? WHERE prospect_id=?", [json.dumps(new_p), r[0]])
+        _set_setting(db, "shipping_catalog_v3", True)
     for c in ("shopify_order_id", "shopify_order_name", "tracking_url", "carrier"):
         if c not in cols:
             db.execute(f"ALTER TABLE shipments ADD COLUMN {c} TEXT DEFAULT ''")
