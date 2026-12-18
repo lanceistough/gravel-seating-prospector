@@ -1051,8 +1051,19 @@ def api_sync_queue_first_dm():
     """Queue Lance's first DM for one creator, for the Mac helper to send through Beeper.
     Refuses anyone @gravel has already messaged (Beeper chat, phone history, or app messages)
     and anyone whose past DMs haven't been checked yet."""
+    return _queue_first_dm(str((request.json or {}).get("username", "")), 1, "auto")
+
+
+@app.route("/api/outreach/send_stock", methods=["POST"])
+@login_required
+def api_outreach_send_stock():
+    """One click: queue the stock first DM ("dude you're so rad...") to send through Beeper."""
+    return _queue_first_dm(str((request.json or {}).get("username", "")), session.get("user_id") or 1, "stock")
+
+
+def _queue_first_dm(username, user_id, source):
     db = get_db()
-    u = str((request.json or {}).get("username", "")).lstrip("@")
+    u = username.strip().lstrip("@")
     row = db.execute("SELECT id FROM prospects WHERE username=?", [u]).fetchone()
     if not row:
         return jsonify({"error": "unknown creator"}), 404
@@ -1062,15 +1073,16 @@ def api_sync_queue_first_dm():
     msgs = db.execute("SELECT COUNT(*) FROM outreach_messages WHERE prospect_id=? AND status IN ('sent','queued')",
                       [pid]).fetchone()[0]
     if (chat and chat["chat_id"]) or msgs or (hist and hist["found"]):
-        return jsonify({"error": "already messaged"}), 409
+        return jsonify({"error": "Already messaged by @gravel, so nothing was sent."}), 409
     if not hist:
-        return jsonify({"error": "past DMs not checked yet"}), 409
+        return jsonify({"error": "Not checked for past @gravel DMs yet (the Mac checks new creators overnight). Try tomorrow."}), 409
     text = oa.get_playbook(db)["scripts"]["first_dm"]
-    db.execute("""INSERT INTO outreach_messages (prospect_id, stage, draft, final_text, status,
-                  created_by, sent_by, source) VALUES (?, 'first_dm', ?, ?, 'queued', 1, 1, 'auto')""",
-               [pid, text, text])
+    db.execute("DELETE FROM outreach_messages WHERE prospect_id=? AND status='draft' AND stage='first_dm'", [pid])
+    cur = db.execute("""INSERT INTO outreach_messages (prospect_id, stage, draft, final_text, status,
+                  created_by, sent_by, source) VALUES (?, 'first_dm', ?, ?, 'queued', ?, ?, ?)""",
+               [pid, text, text, user_id, user_id, source])
     db.commit()
-    return jsonify({"queued": u, "text": text})
+    return jsonify({"ok": True, "queued": u, "id": cur.lastrowid, "text": text})
 
 
 @app.route("/api/sync/shipping-digest")
@@ -2275,12 +2287,23 @@ function outreachCard(it, i) {
     '<span class="o-stage">' + escH(it.stage_label) + '</span>' +
     '<span class="o-meta">★ ' + it.avg_rating + ' · ' + fmt(it.followers) + ' followers</span>' + stageTag(it.username) + '</div>' +
     foundViaHtml(it.found_via) +
+    (it.stage === 'first_dm' && !queued ? '<div class="o-actions" style="margin:0 0 8px"><button class="o-btn primary" onclick="sendStock(' + i + ')" title="' + escH(outreachData.first_dm_script || '') + '">👋 Send \u201cdude you\u2019re so rad\u201d</button></div>' : '') +
     (it.stage === 'first_dm' && !it.history_checked ? '<div class="o-meta" style="color:#b45309;margin-bottom:6px">\u26a0\ufe0f Not checked for past @gravel DMs yet (the Mac checks new creators overnight).</div>' : '') +
     (it.notes ? '<div class="o-meta" style="margin-bottom:8px">📝 ' + escH(it.notes) + '</div>' : '') +
     (hist ? '<div class="o-history">' + hist + '</div>' : '') +
     (it.reply ? '<div class="o-reply">💬 They replied: ' + escH(it.reply.text) + '</div>' : '') +
     body + '<div class="o-err" id="o-err-' + i + '">' +
     escH(it.draft && it.draft.send_error ? 'Beeper couldn\u2019t send this: ' + it.draft.send_error : '') + '</div></div>';
+}
+
+async function sendStock(i) {
+  const it = outreachData.ready[i];
+  const res = await fetch('/api/outreach/send_stock', {method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({username: it.username})});
+  const d = await res.json();
+  if (!d.ok) { document.getElementById('o-err-' + i).textContent = d.error; return; }
+  it.draft = {id: d.id, status: 'queued', final_text: d.text, draft: d.text};
+  document.getElementById('o-card-' + i).outerHTML = outreachCard(it, i);
 }
 
 async function sendBeeper(i) {
@@ -3068,6 +3091,7 @@ async function openRowDm(username, btn) {
     '<textarea id="' + key + '-text" ' + (queued ? 'disabled ' : '') + 'style="width:100%;min-height:80px;border:1.5px solid #e8e8e8;border-radius:8px;padding:10px 12px;font-size:14px;line-height:1.5;font-family:inherit;resize:vertical;outline:none">' + escH(text) + '</textarea>' +
     '<div class="o-actions">' + (queued ?
       '<span class="o-meta">⏳ Queued, sends from your Beeper on the next sync.</span><button class="o-btn" data-u="' + escH(username) + '" onclick="rowCancel(this.dataset.u)">Cancel</button>' :
+      (d.stage === 'first_dm' ? '<button class="o-btn primary" data-u="' + escH(username) + '" onclick="rowStock(this.dataset.u)">👋 Send \u201cdude you\u2019re so rad\u201d</button>' : '') +
       (d.beeper_configured ? '<button class="o-btn primary" data-u="' + escH(username) + '" onclick="rowBeeper(this.dataset.u)">📤 Send via Beeper</button>' : '') +
       '<button class="o-btn' + (d.beeper_configured ? '' : ' primary') + '" data-u="' + escH(username) + '" onclick="rowCopy(this.dataset.u)">📋 Copy &amp; open DM</button>' +
       '<button class="o-btn" data-u="' + escH(username) + '" onclick="rowSent(this.dataset.u)">✓ Mark sent</button>') +
@@ -3095,6 +3119,18 @@ async function rowSent(u) {
   const d = await res.json();
   if (!d.ok) { document.getElementById(rowKey(u) + '-msg').textContent = d.error; return; }
   loadReviewed();
+}
+
+async function rowStock(u) {
+  const res = await fetch('/api/outreach/send_stock', {method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({username: u})});
+  const d = await res.json();
+  const msg = document.getElementById(rowKey(u) + '-msg');
+  if (!d.ok) { msg.textContent = d.error; return; }
+  rowDm[u].id = d.id;
+  const t = document.getElementById(rowKey(u) + '-text');
+  t.value = d.text; t.disabled = true;
+  msg.textContent = '⏳ Queued, sends from your Beeper within about 2 minutes.';
 }
 
 async function rowBeeper(u) {
