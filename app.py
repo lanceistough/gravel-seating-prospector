@@ -18,6 +18,7 @@ from werkzeug.security import generate_password_hash, check_password_hash
 
 import outreach_agent as oa
 import shipping
+import pipeline
 
 load_dotenv()
 
@@ -948,6 +949,18 @@ def api_shipping_update(pid):
         return jsonify({"error": str(e)}), 404
 
 
+@app.route("/api/pipeline")
+@login_required
+def api_pipeline():
+    return jsonify(pipeline.compute(get_db()))
+
+
+@app.route("/api/sync/pipeline")
+@sync_auth
+def api_sync_pipeline():
+    return jsonify(pipeline.compute(get_db()))
+
+
 @app.route("/api/shipping/drop", methods=["POST"])
 @login_required
 def api_shipping_drop():
@@ -1425,6 +1438,26 @@ tr:hover td{background:#fafafa}
         padding:18px 20px;margin-bottom:14px}
 .o-card-top{display:flex;align-items:center;gap:10px;margin-bottom:10px;flex-wrap:wrap}
 .o-name{font-weight:700;color:#111;font-size:15px}
+.pipe-stages{display:flex;flex-wrap:wrap;gap:8px}
+.pipe-st{border:1.5px solid #e8e8e8;background:#fff;border-radius:12px;padding:10px 12px;min-width:118px;text-align:left;cursor:pointer;font-family:inherit}
+.pipe-st b{display:block;font-size:20px}
+.pipe-st span{font-size:12px;color:#666}
+.pipe-st.on{border-color:#111;background:#111}.pipe-st.on b,.pipe-st.on span{color:#fff}
+.pipe-st.zero{opacity:.45}
+.pipe-row{display:grid;grid-template-columns:minmax(180px,1.4fr) 70px 90px minmax(150px,1fr) minmax(140px,1.4fr) 90px;gap:10px;align-items:center;padding:9px 14px;border-bottom:1px solid #f0f0f0;font-size:13px}
+.pipe-row:last-child{border-bottom:none}
+.pipe-needs{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:10px;margin-bottom:16px}
+.pipe-need{background:#fff7ed;border:1.5px solid #fed7aa;border-radius:12px;padding:12px 14px;font-size:13px}
+.pipe-need b{font-size:14px}
+.pipe-need .o-btn{margin-top:8px}
+.stage-tag{display:inline-block;font-size:11px;font-weight:600;padding:3px 9px;border-radius:20px;white-space:nowrap}
+.stage-not_contacted,.stage-done,.stage-not_interested{background:#f1f1f1;color:#666}
+.stage-dmd{background:#eef2ff;color:#3346a8}
+.stage-talking{background:#e0f2fe;color:#075985}
+.stage-needs_picks,.stage-ready{background:#ffedd5;color:#9a3412}
+.stage-shipped,.stage-delivered{background:#dcfce7;color:#166534}
+.stage-posted,.stage-partner{background:#fef9c3;color:#854d0e}
+.stage-on_hold{background:#fde2e2;color:#9b1c1c}
 .o-stage{font-size:11px;font-weight:600;padding:3px 9px;border-radius:20px;background:#eef2ff;color:#3346a8}
 .o-meta{font-size:12px;color:#999}
 .o-card textarea{width:100%;min-height:84px;border:1.5px solid #e8e8e8;border-radius:8px;
@@ -1475,6 +1508,7 @@ tr:hover td{background:#fafafa}
 
 <div id="header">
   <img src="/static/logo.png" class="logo" alt="Product Seeding">
+  <button class="tab-btn {% if tab=='pipeline' %}active{% endif %}" onclick="showTab('pipeline')">Pipeline <span id="pipe-badge" class="ship-badge" style="display:none"></span></button>
   <button class="tab-btn {% if tab=='discover' %}active{% endif %}" onclick="showTab('discover')">Discover</button>
   <button class="tab-btn {% if tab=='reviewed' %}active{% endif %}" onclick="showTab('reviewed')">Reviewed</button>
   <button class="tab-btn {% if tab=='outreach' %}active{% endif %}" onclick="showTab('outreach')">Outreach</button>
@@ -1613,6 +1647,23 @@ tr:hover td{background:#fafafa}
 </div>
 
 <!-- ── SHIPPING ──────────────────────────────────────────── -->
+<div id="pipeline" style="display:none;padding:80px 24px 40px;max-width:1060px;margin:0 auto">
+  <div class="o-head">
+    <div>
+      <h2>Pipeline</h2>
+      <div class="o-sub">Where every rated creator is right now. Worked out from the DMs and shipments, so it's always up to date and nobody sets it by hand.</div>
+    </div>
+    <div style="display:flex;gap:8px"><button class="o-btn" onclick="loadPipeline()">↻ Refresh</button></div>
+  </div>
+  <div id="pipe-needs"></div>
+  <div id="pipe-stages" class="pipe-stages"></div>
+  <div style="display:flex;gap:8px;align-items:center;margin:14px 0 10px">
+    <input id="pipe-q" class="ship-in" placeholder="Find someone by handle or name" oninput="renderPipeList()" style="max-width:320px;margin:0">
+    <span id="pipe-title" class="o-meta"></span>
+  </div>
+  <div id="pipe-list" class="o-card" style="padding:0"></div>
+</div>
+
 <div id="shipping" style="display:none;padding:80px 24px 40px;max-width:980px;margin:0 auto">
   <div class="o-head">
     <div>
@@ -1817,7 +1868,7 @@ let sortCol = 'avg_rating', sortAsc = false;
 let filterMin = 1, filterMax = 5;
 
 // ── Tab switching ──────────────────────────────────────────
-const TABS = ['discover','reviewed','outreach','shipping','partners','settings','analysis'];
+const TABS = ['pipeline','discover','reviewed','outreach','shipping','partners','settings','analysis'];
 function showTab(tab) {
   TABS.forEach(t =>
     document.getElementById(t).style.display = 'none');
@@ -1831,9 +1882,77 @@ function showTab(tab) {
   if (tab==='outreach') loadOutreach();
   if (tab==='shipping') loadShipping();
   if (tab==='partners') loadPartners();
+  if (tab==='pipeline') loadPipeline();
   history.replaceState(null,'','/?tab='+tab);
 }
 
+
+// ── Pipeline: one stage per creator, shown everywhere ─────
+let pipeData = null, pipeStage = null;
+const PIPE = {};
+function stageTag(u) {
+  const p = PIPE[u];
+  return p ? '<span class="stage-tag stage-' + p.stage + '" title="' + escH(p.detail || '') + '">' + escH(p.stage_label) + '</span>' : '';
+}
+async function loadPipe() {
+  try {
+    const r = await fetch('/api/pipeline');
+    if (!r.ok) return;
+    pipeData = await r.json();
+    pipeData.creators.forEach(c => PIPE[c.username] = c);
+    const n = pipeData.needs_you, tot = n.pick.length + n.pack.length + n.reply.length;
+    const b = document.getElementById('pipe-badge');
+    b.textContent = tot; b.style.display = tot ? 'inline' : 'none';
+  } catch (e) {}
+}
+async function loadPipeline() {
+  await loadPipe();
+  if (pipeData) renderPipeline();
+  if (reviewedData && reviewedData.length) renderTable();
+}
+function renderPipeline() {
+  const n = pipeData.needs_you;
+  const box = (key, title, sub, list, go) => list.length ? '<div class="pipe-need"><b>' + title + ' · ' + list.length + '</b>' +
+    '<div class="o-meta" style="margin:2px 0 4px">' + sub + '</div><div>' + list.slice(0, 8).map(u => '@' + escH(u)).join(', ') +
+    (list.length > 8 ? ' +' + (list.length - 8) + ' more' : '') + '</div>' + go + '</div>' : '';
+  const needs = box('pick', '📦 Pick products', 'Address is in. Choose what goes in the box.', n.pick,
+      '<button class="o-btn" onclick="showTab(\\'shipping\\')">Open Addresses</button>') +
+    box('pack', '✅ Pack and ship', 'Products picked. Pack, buy labels, paste tracking.', n.pack,
+      '<button class="o-btn" onclick="showTab(\\'shipping\\')">Open Addresses</button>') +
+    box('reply', '💬 Replied, waiting on us', 'They wrote back and nobody has answered yet.', n.reply,
+      '<button class="o-btn" onclick="pipePick(\\'talking\\')">Show them</button>');
+  document.getElementById('pipe-needs').innerHTML = needs ? '<div class="o-section-title">Needs you</div><div class="pipe-needs">' + needs + '</div>' :
+    '<div class="o-card" style="color:#166534">Nothing waiting on you right now.</div>';
+  document.getElementById('pipe-stages').innerHTML = pipeData.stages.map(s =>
+    '<button class="pipe-st' + (pipeStage === s.key ? ' on' : '') + (s.count ? '' : ' zero') + '" title="' + escH(s.help) + '" onclick="pipePick(\\'' + s.key + '\\')"><b>' + s.count + '</b><span>' + escH(s.label) + '</span></button>').join('');
+  renderPipeList();
+}
+function pipePick(k) { pipeStage = pipeStage === k ? null : k; renderPipeline(); }
+function renderPipeList() {
+  const q = (document.getElementById('pipe-q').value || '').toLowerCase().replace('@', '');
+  let rows = pipeData.creators;
+  if (q) rows = rows.filter(c => c.username.toLowerCase().includes(q) || c.full_name.toLowerCase().includes(q));
+  else if (pipeStage) rows = rows.filter(c => c.stage === pipeStage);
+  else rows = rows.filter(c => !['not_contacted', 'not_interested', 'done'].includes(c.stage));
+  const st = pipeData.stages.find(s => s.key === pipeStage);
+  document.getElementById('pipe-title').textContent = q ? rows.length + ' found' :
+    st ? st.label + ' · ' + rows.length + ' · ' + st.help : 'Everyone in motion · ' + rows.length + ' (click a stage to filter)';
+  document.getElementById('pipe-list').innerHTML = rows.length ? rows.slice(0, 400).map(c =>
+    '<div class="pipe-row"><div><b>' + escH(c.full_name || c.username) + '</b><br><a class="t-handle" href="' + escH(c.profile_url) + '" target="_blank">@' + escH(c.username) + '</a></div>' +
+    '<div>★ ' + c.avg_rating + '</div><div class="o-meta">' + fmt(c.followers) + '</div>' +
+    '<div>' + stageTag(c.username) + (c.unanswered ? ' <span class="stage-tag" style="background:#fee2e2;color:#991b1b">reply waiting</span>' : '') + '</div>' +
+    '<div class="o-meta">' + escH([c.detail, c.since ? 'since ' + shortDate(c.since) : ''].filter(Boolean).join(' · ')) +
+      (c.last_reply ? '<div class="o-reply">💬 ' + escH(c.last_reply) + '</div>' : '') + '</div>' +
+    '<div>' + (['not_contacted', 'dmd', 'talking'].includes(c.stage) ?
+      '<button class="o-btn" style="font-size:11px;padding:4px 8px" data-u="' + escH(c.username) + '" onclick="pipeNo(this.dataset.u)" title="Take them out of the pipeline">Not interested</button>' :
+      c.stage === 'not_interested' ? '<button class="o-btn" style="font-size:11px;padding:4px 8px" data-u="' + escH(c.username) + '" onclick="pipeNo(this.dataset.u, true)">Undo</button>' : '') + '</div></div>').join('') :
+    '<div style="padding:16px;color:#888">Nobody here.</div>';
+}
+async function pipeNo(u, undo) {
+  await fetch('/api/update_row', {method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({username: u, field: 'outreach_status', value: undo ? '' : 'not interested'})});
+  loadPipeline();
+}
 
 // ── Shipping ───────────────────────────────────────────────
 let shipData = null;
@@ -2119,7 +2238,7 @@ function renderOutreach() {
   document.getElementById('o-waiting').innerHTML = w.length ?
     '<div class="o-section-title">Waiting · ' + w.length + '</div><div class="o-card">' +
     w.map(it => '<div class="o-wait-row"><span><b>' + escH(it.full_name || it.username) + '</b> <span class="o-meta">@' +
-      escH(it.username) + ' · ' + escH(it.outreach_status) + '</span>' +
+      escH(it.username) + '</span> ' + stageTag(it.username) +
       (it.reply ? '<div class="o-reply">💬 ' + escH(it.reply.text) + '</div>' : '') +
       '</span><span class="o-meta">' + escH(it.waiting) + '</span></div>').join('') +
     '</div>' : '';
@@ -2154,7 +2273,7 @@ function outreachCard(it, i) {
     '<div class="o-card-top"><span class="o-name">' + escH(it.full_name || it.username) + '</span>' +
     '<a class="t-handle" href="' + escH(it.profile_url || ('https://instagram.com/' + it.username)) + '" target="_blank">@' + escH(it.username) + '</a>' +
     '<span class="o-stage">' + escH(it.stage_label) + '</span>' +
-    '<span class="o-meta">★ ' + it.avg_rating + ' · ' + fmt(it.followers) + ' followers' + (it.outreach_status ? ' · ' + escH(it.outreach_status) : '') + '</span></div>' +
+    '<span class="o-meta">★ ' + it.avg_rating + ' · ' + fmt(it.followers) + ' followers</span>' + stageTag(it.username) + '</div>' +
     foundViaHtml(it.found_via) +
     (it.stage === 'first_dm' && !it.history_checked ? '<div class="o-meta" style="color:#b45309;margin-bottom:6px">\u26a0\ufe0f Not checked for past @gravel DMs yet (the Mac checks new creators overnight).</div>' : '') +
     (it.notes ? '<div class="o-meta" style="margin-bottom:8px">📝 ' + escH(it.notes) + '</div>' : '') +
@@ -2883,8 +3002,6 @@ function renderTable() {
       return '<div><span style="color:#ccc;font-size:11px">' + name + '</span> <span style="color:#fff">' + stars + '</span></div>';
     }).join('');
 
-    const statuses = ['', ...(configData.outreach_statuses || [])];
-    const statusOpts = statuses.map(s=>`<option ${r.outreach_status===s?'selected':''}>${s}</option>`).join('');
 
     return `<tr>
       <td>
@@ -2899,9 +3016,7 @@ function renderTable() {
           <div class="avg-tooltip">${tooltipHtml}</div>
         </div>
       </td>
-      <td class="t-status">
-        <select onchange="updateField('${r.username}','outreach_status',this.value)">${statusOpts}</select>
-      </td>
+      <td class="t-status">${stageTag(r.username)}</td>
       <td class="t-notes">
         <input type="text" value="${(r.notes||'').replace(/"/g,'&quot;')}" placeholder="Add note…"
           onblur="updateField('${r.username}','notes',this.value)"
@@ -3158,6 +3273,7 @@ function pollAnalysisStatus() {
 const initTab = '{{ tab }}';
 showTab(initTab);
 loadProspects();
+if (initTab !== 'pipeline') loadPipe().then(() => { if (reviewedData.length) renderTable(); });
 </script>
 </body></html>"""
 
