@@ -1013,6 +1013,25 @@ def api_sync_plan_products():
     return jsonify(out)
 
 
+@app.route("/api/sync/fix-address", methods=["POST"])
+@sync_auth
+def api_sync_fix_address():
+    """Correct address fields only (no status, products, or DMs). items: [{username, name, address1, ...}]"""
+    db = get_db()
+    out = []
+    for it in (request.json or {}).get("items") or []:
+        row = db.execute("SELECT id FROM prospects WHERE username=?", [str(it.get("username", "")).lstrip("@")]).fetchone()
+        if not row:
+            out.append({"username": it.get("username"), "error": "unknown creator"}); continue
+        fields = {k: it[k] for k in shipping.EDITABLE if k in it and k != "tracking"}
+        try:
+            r = shipping.update(db, row["id"], fields)
+            out.append({"username": it.get("username"), "status": r["status"], "city": r["city"], "country": r["country"]})
+        except ValueError as e:
+            out.append({"username": it.get("username"), "error": str(e)})
+    return jsonify(out)
+
+
 @app.route("/api/sync/queue-first-dm", methods=["POST"])
 @sync_auth
 def api_sync_queue_first_dm():
