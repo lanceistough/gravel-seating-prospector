@@ -22,6 +22,8 @@ STAGES = [
 ]
 LABELS = {k: l for k, l, _ in STAGES}
 
+SYSTEM_NOTICES = ("You can't message this account", "You can\u2019t message this account")
+
 SHIP_TO_STAGE = {
     "needs products": "needs_picks", "ready": "ready", "shipped": "shipped",
     "delivered": "delivered", "posted": "posted", "done": "done", "on hold": "on_hold",
@@ -64,6 +66,8 @@ def compute(db):
         pid = c["id"]
         s, ch, sm = ships.get(pid), chats.get(pid) or {}, sent.get(pid)
         last_in = _ts(ch.get("last_inbound_at"))
+        if (ch.get("last_inbound_text") or "").startswith(SYSTEM_NOTICES):
+            last_in = ""  # Instagram's own notice, not something they wrote
         last_out = max(_ts(ch.get("last_outbound_at")), _ts((sm or {}).get("last")))
         replied = bool(last_in)
         unanswered = bool(last_in) and (not last_out or last_in > last_out)
@@ -105,7 +109,8 @@ def compute(db):
             "profile_url": c["profile_url"] or f"https://instagram.com/{c['username']}",
             "stage": stage, "stage_label": LABELS[stage], "since": since or "",
             "detail": ", ".join(detail),
-            "unanswered": unanswered and stage not in ("not_interested", "done"),
+            # Only flag where a reply is the next step; once the address is in, the next step is shipping.
+            "unanswered": unanswered and stage in ("dmd", "talking"),
             "last_reply": (ch.get("last_inbound_text") or "")[:200] if unanswered else "",
         })
 
