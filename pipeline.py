@@ -28,6 +28,11 @@ SHIP_TO_STAGE = {
 }
 
 
+def _ts(v):
+    """Beeper gives 2026-12-16T18:00:00.000Z, SQLite gives 2026-12-16 18:00:00 (both UTC); make them comparable."""
+    return (v or "").replace("T", " ").replace("Z", "")[:19]
+
+
 def _rows(db, sql, args=()):
     return db.execute(sql, args).fetchall()
 
@@ -58,8 +63,8 @@ def compute(db):
     for c in creators:
         pid = c["id"]
         s, ch, sm = ships.get(pid), chats.get(pid) or {}, sent.get(pid)
-        last_in = ch.get("last_inbound_at") or ""
-        last_out = max(ch.get("last_outbound_at") or "", (sm or {}).get("last") or "")
+        last_in = _ts(ch.get("last_inbound_at"))
+        last_out = max(_ts(ch.get("last_outbound_at")), _ts((sm or {}).get("last")))
         replied = bool(last_in)
         unanswered = bool(last_in) and (not last_out or last_in > last_out)
         contacted = bool(sm) or bool(ch.get("last_outbound_at")) or pid in past or pid in queued
