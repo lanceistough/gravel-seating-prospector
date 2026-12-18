@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Nightly: check @gravel's Instagram DMs on the USB Android phone for creators the app hasn't
-checked yet, so nobody gets a first DM twice. Read-only on Instagram: it types only into the DM
-search bar, opens threads and scrolls; it never types into a chat.
+checked yet, so nobody gets a first DM twice. It types only into the DM search bar, opens threads
+and scrolls; it never types into a chat. Then it follows, from @gravel, everyone the Mac DM'd in the
+last few days (from the sync log), so every creator we message is also followed.
 
 Beeper already records every NEW DM live. This covers OLD history Beeper never loaded.
 
@@ -252,6 +253,66 @@ def to_messages(handle, thread, now):
 
 # ── Main ─────────────────────────────────────────────────────────────────────
 
+FOLLOW_LOG = Path.home() / "Library/Logs/productseeding-beeper.log"
+FOLLOWED = Path.home() / ".config/productseeding/followed.json"
+FOLLOW_DAYS = 4
+MAX_FOLLOWS = 40
+
+
+def recently_dmd():
+    """Handles the Mac sent a DM to in the last FOLLOW_DAYS days, oldest first."""
+    since = (datetime.now() - timedelta(days=FOLLOW_DAYS)).strftime("%Y-%m-%d")
+    out = []
+    try:
+        for line in FOLLOW_LOG.read_text(errors="ignore").splitlines():
+            m = re.match(r"(\d{4}-\d{2}-\d{2}) [\d:]+ sent to @([\w.]+)", line)
+            if m and m.group(1) >= since and m.group(2) not in out:
+                out.append(m.group(2))
+    except FileNotFoundError:
+        pass
+    return out
+
+
+def follow(handle):
+    adb("shell", "am", "start", "-a", "android.intent.action.VIEW", "-d",
+        f"https://www.instagram.com/{handle}/", "com.instagram.android")
+    time.sleep(4)
+    ns = nodes()
+    if not find(ns, text=handle):
+        return None, "profile didn't open"
+    if find(ns, text="Following") or find(ns, text="Requested"):
+        return True, "already following"
+    btn = find(ns, text="Follow") or find(ns, text="Follow back")
+    if not btn:
+        return None, "no Follow button"
+    tap(btn)
+    time.sleep(3)
+    ns = nodes()
+    ok = bool(find(ns, text="Following") or find(ns, text="Requested"))
+    return (True, "followed") if ok else (None, "tap didn't stick")
+
+
+def follow_recent():
+    done = set(json.loads(FOLLOWED.read_text())) if FOLLOWED.exists() else set()
+    todo = [h for h in recently_dmd() if h not in done][:MAX_FOLLOWS]
+    if not todo:
+        return
+    log(f"Following {len(todo)} recently DM'd creators from @{ACCOUNT}.")
+    for h in todo:
+        if phone_busy():
+            log("Stopping follows: another tool started using the phone.")
+            break
+        try:
+            ok, why = follow(h)
+        except Exception as e:
+            ok, why = None, f"error ({e})"
+        log(f"  follow @{h}: {why}{'' if ok else '; will retry next run'}")
+        if ok:
+            done.add(h)
+            FOLLOWED.write_text(json.dumps(sorted(done)))
+        time.sleep(3)
+
+
 def main():
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     dry = "--dry-run" in sys.argv or bool(args)
@@ -260,7 +321,8 @@ def main():
         todo = [{"id": None, "username": a} for a in args]
     else:
         todo = bs.app_call(env, "/api/sync/state").get("history_unchecked") or []
-    if not todo:
+    follows_due = not args and bool([h for h in recently_dmd()])
+    if not todo and not follows_due:
         log("Nothing to check.")
         return
     busy = phone_busy()
@@ -296,6 +358,8 @@ def main():
                 f"{' (sent an address)' if addr else ''}")
             if c["id"]:
                 items.append({"prospect_id": c["id"], "messages": msgs, "address_received": addr})
+        if not args:
+            follow_recent()
     finally:
         try:
             to_inbox()
