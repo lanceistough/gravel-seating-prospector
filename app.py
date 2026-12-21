@@ -5,7 +5,7 @@ Run:  python3 -B app.py
 Open: http://localhost:5001
 """
 
-import os, json, sqlite3, hashlib, hmac, secrets, threading, yaml
+import os, re, json, sqlite3, hashlib, hmac, secrets, threading, yaml
 from datetime import datetime
 from pathlib import Path
 from functools import wraps
@@ -1015,6 +1015,42 @@ def api_sync_addresses():
         out.append({"username": it.get("username"), "result": r and {k: r[k] for k in (
             "status", "name", "city", "state", "country", "note", "thanks_queued")}})
     return jsonify(out)
+
+
+@app.route("/api/sync/add-creator", methods=["POST"])
+@sync_auth
+def api_sync_add_creator():
+    """Add a creator Lance found himself, with his rating.
+    {username, full_name, followers, following, posts_count, bio, image, rating, rater_name}"""
+    d = request.json or {}
+    username = str(d.get("username", "")).strip().lstrip("@").lower()
+    if not re.fullmatch(r"[a-z0-9._]{1,30}", username):
+        return jsonify({"error": "bad username"}), 400
+    db = get_db()
+    row = db.execute("SELECT id FROM prospects WHERE username=?", [username]).fetchone()
+    if not row:
+        db.execute("""INSERT INTO prospects (username, full_name, bio, followers, following, posts_count,
+                      profile_url, source_brands_str, recent_images) VALUES (?,?,?,?,?,?,?,?,?)""",
+                   [username, str(d.get("full_name") or "")[:100], str(d.get("bio") or "")[:500],
+                    int(d.get("followers") or 0), int(d.get("following") or 0), int(d.get("posts_count") or 0),
+                    "https://www.instagram.com/" + username + "/", "added by hand",
+                    json.dumps([d["image"]] if d.get("image") else [])])
+        row = db.execute("SELECT id FROM prospects WHERE username=?", [username]).fetchone()
+        created = True
+    else:
+        created = False
+    rating = d.get("rating")
+    rater = None
+    if rating:
+        rater = db.execute("SELECT id, name FROM users WHERE name LIKE ? ORDER BY id LIMIT 1",
+                           [str(d.get("rater_name") or "Lance") + "%"]).fetchone()
+        if not rater:
+            return jsonify({"error": "no such user"}), 400
+        db.execute("""INSERT INTO ratings (prospect_id, user_id, rating, updated_at) VALUES (?,?,?,CURRENT_TIMESTAMP)
+                      ON CONFLICT(prospect_id, user_id) DO UPDATE SET rating=excluded.rating, updated_at=CURRENT_TIMESTAMP""",
+                   [row["id"], rater["id"], int(rating)])
+    db.commit()
+    return jsonify({"prospect_id": row["id"], "created": created, "rated_by": rater and rater["name"]})
 
 
 @app.route("/api/sync/plan-products", methods=["POST"])
