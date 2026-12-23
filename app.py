@@ -1089,6 +1089,30 @@ def api_sync_fix_address():
     return jsonify(out)
 
 
+@app.route("/api/sync/shipment-status", methods=["POST"])
+@sync_auth
+def api_sync_shipment_status():
+    """Set one box's status (e.g. delivered/posted) and optionally append a note. No DMs."""
+    d = request.json or {}
+    db = get_db()
+    row = db.execute("SELECT id FROM prospects WHERE username=?", [str(d.get("username", "")).lstrip("@")]).fetchone()
+    if not row:
+        return jsonify({"error": "unknown creator"}), 404
+    if d.get("status") not in shipping.STATUSES:
+        return jsonify({"error": "bad status"}), 400
+    fields = {"status": d["status"]}
+    if d.get("note"):
+        cur = db.execute("SELECT note FROM shipments WHERE prospect_id=?", [row["id"]]).fetchone()
+        old = (cur["note"] if cur else "") or ""
+        if d["note"] not in old:
+            fields["note"] = (old + "\n" + d["note"]).strip()
+    try:
+        r = shipping.update(db, row["id"], fields)
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 404
+    return jsonify({"username": d.get("username"), "status": r["status"], "note": r.get("note")})
+
+
 @app.route("/api/sync/queue-first-dm", methods=["POST"])
 @sync_auth
 def api_sync_queue_first_dm():
