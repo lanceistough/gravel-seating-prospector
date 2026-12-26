@@ -1466,6 +1466,8 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;backgrou
 .card-bio{font-size:13px;color:#444;line-height:1.5;overflow:hidden;
           display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;margin-bottom:8px}
 .card-brands{display:flex;flex-wrap:wrap;gap:5px;margin-bottom:8px}
+.follower-badge{display:inline-block;background:#e7f7ec;color:#1e7a3c;font-size:12px;font-weight:600;padding:4px 10px;border-radius:999px;margin:4px 0 6px}
+.follower-badge-sm{color:#1e7a3c;font-weight:600}
 .brand-tag{background:#f0f4ff;color:#3355aa;font-size:11px;padding:3px 8px;
            border-radius:20px;font-weight:500}
 .image-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:3px;
@@ -2555,6 +2557,10 @@ function dmCell(r) {
 
 function foundViaHtml(list) {
   if (!list || !list.length) return '';
+  const follows = list.some(f => f.brand === 'gravel-follower');
+  list = list.filter(f => f.brand !== 'gravel-follower' && f.brand !== 'added by hand');
+  const badge = follows ? '<div class="found-via follower-badge-sm">✓ Already follows @gravel</div>' : '';
+  if (!list.length) return badge;
   const parts = list.slice(0, 3).map(f => {
     const b = escH(f.brand);
     return f.post_url
@@ -2562,7 +2568,7 @@ function foundViaHtml(list) {
       : '<a href="https://www.instagram.com/' + encodeURIComponent(f.brand) + '/tagged/" target="_blank" title="@' + b + '\u2019s Tagged page">@' + b + '</a>';
   });
   const more = list.length > 3 ? ' +' + (list.length - 3) + ' more' : '';
-  return '<div class="found-via">🏷️ Tagged ' + parts.join(', ') + more + '</div>';
+  return badge + '<div class="found-via">🏷️ Tagged ' + parts.join(', ') + more + '</div>';
 }
 
 function fillTemplate(tpl, it) {
@@ -3059,11 +3065,15 @@ function showCard(skipPopup) {
 
   const p = allProspects[current];
   const initial = (p.username||'?')[0].toUpperCase();
-  const brandList = (p.source_brands_str||'').split(',').filter(Boolean);
-  const brands = brandList.map(b=>`<span class="brand-tag">@${b.trim()}</span>`).join('');
-  const brandLine = brandList.length
-    ? `<div style="font-size:11px;color:#aaa;margin-bottom:4px">Found via ${brandList.map(b=>'@'+b.trim()).join(', ')}</div>`
+  const srcTokens = (p.source_brands_str||'').split(',').map(b=>b.trim()).filter(Boolean);
+  const isFollower = srcTokens.includes('gravel-follower');
+  const brandList = srcTokens.filter(b => b !== 'gravel-follower' && b !== 'added by hand');
+  const followerBadge = isFollower
+    ? `<div class="follower-badge">✓ Already follows @gravel</div>`
     : '';
+  const brandLine = brandList.length
+    ? `<div style="font-size:11px;color:#aaa;margin-bottom:4px">Found via ${brandList.map(b=>'@'+b).join(', ')}</div>`
+    : (srcTokens.includes('added by hand') ? `<div style="font-size:11px;color:#aaa;margin-bottom:4px">Added by hand</div>` : '');
 
   const card = document.createElement('div');
   card.className = 'card';
@@ -3074,6 +3084,7 @@ function showCard(skipPopup) {
     <div class="card-avatar">${initial}</div>
     <div class="card-name">${p.full_name||p.username}</div>
     <div class="card-handle"><a href="${p.profile_url}" target="gravel_ig" onclick="openProfileWindow('${p.profile_url}');return false;">@${p.username}</a></div>
+    ${followerBadge}
     ${brandLine}
     <div class="card-stats">
       <div class="stat"><span class="stat-value">${fmt(p.followers)}</span><span class="stat-label">Followers</span></div>
