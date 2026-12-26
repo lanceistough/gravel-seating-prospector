@@ -1053,6 +1053,31 @@ def api_sync_add_creator():
     return jsonify({"prospect_id": row["id"], "created": created, "rated_by": rater and rater["name"]})
 
 
+@app.route("/api/sync/add-prospects", methods=["POST"])
+@sync_auth
+def api_sync_add_prospects():
+    """Bulk-add leads to the rating queue. Skips usernames already in the app (never touches them).
+    {source: "follows @gravel", items: [{username, full_name, followers, following, posts_count, bio, score}]}"""
+    d = request.json or {}
+    source = str(d.get("source") or "added by hand")[:100]
+    db = get_db()
+    added, skipped = [], []
+    for it in d.get("items") or []:
+        username = str(it.get("username", "")).strip().lstrip("@").lower()
+        if not re.fullmatch(r"[a-z0-9._]{1,30}", username):
+            skipped.append({"username": username, "why": "bad username"}); continue
+        if db.execute("SELECT 1 FROM prospects WHERE username=?", [username]).fetchone():
+            skipped.append({"username": username, "why": "already in app"}); continue
+        db.execute("""INSERT INTO prospects (username, full_name, bio, followers, following, posts_count,
+                      profile_url, source_brands_str, score, recent_images) VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                   [username, str(it.get("full_name") or "")[:100], str(it.get("bio") or "")[:500],
+                    int(it.get("followers") or 0), int(it.get("following") or 0), int(it.get("posts_count") or 0),
+                    "https://www.instagram.com/" + username + "/", source, float(it.get("score") or 0), "[]"])
+        added.append(username)
+    db.commit()
+    return jsonify({"added": len(added), "skipped": skipped})
+
+
 @app.route("/api/sync/plan-products", methods=["POST"])
 @sync_auth
 def api_sync_plan_products():
