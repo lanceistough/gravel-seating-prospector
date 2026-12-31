@@ -357,6 +357,110 @@ def api_rate():
         oa.auto_draft_async(DB_PATH, prospect["id"])
     return jsonify({"ok": True})
 
+# ── Add a creator by pasting their Instagram link ─────────
+_IG_UA = {"User-Agent": "facebookexternalhit/1.1"}
+_IG_SKIP = {"p", "reel", "reels", "tv", "share", "stories", "explore", "accounts", "s", ""}
+
+def _ig_user_from_path(url):
+    m = re.search(r"instagram\.com/([^/?#]+)/?([^/?#]*)", url)
+    if not m:
+        return None
+    first, second = m.group(1).lower(), m.group(2).lower()
+    if first in _IG_SKIP:
+        return None
+    if first == "stories":
+        return second or None
+    return first
+
+def ig_username_from_input(text):
+    """@handle, a profile link, a reel/post link or an instagram.com/share link -> username."""
+    import requests
+    t = (text or "").strip()
+    if not t:
+        return None
+    if "instagram.com" not in t:
+        u = t.lstrip("@").strip().lower()
+        return u if re.fullmatch(r"[a-z0-9._]{1,30}", u) else None
+    if not t.startswith("http"):
+        t = "https://" + t
+    m = re.search(r"instagram\.com/stories/([^/?#]+)", t)
+    if m:
+        return m.group(1).lower()
+    u = _ig_user_from_path(t)
+    if u:
+        return u
+    try:
+        r = requests.get(t, headers=_IG_UA, timeout=10, allow_redirects=True)
+    except Exception:
+        return None
+    u = _ig_user_from_path(r.url)
+    if u:
+        return u
+    m = (re.search(r'og:url" content="https://www\.instagram\.com/([^/"]+)/', r.text)
+         or re.search(r"\(&#064;([A-Za-z0-9._]{1,30})\)", r.text)
+         or re.search(r"\(@([A-Za-z0-9._]{1,30})\)", r.text))
+    return m.group(1).lower() if m else None
+
+def _ig_num(s):
+    s = s.replace(",", "").strip().upper()
+    mult = 1
+    if s.endswith("K"): mult, s = 1000, s[:-1]
+    elif s.endswith("M"): mult, s = 1000000, s[:-1]
+    try:
+        return int(float(s) * mult)
+    except ValueError:
+        return 0
+
+def ig_profile_basics(username):
+    """Best effort: follower/following/post counts and name from the public profile page."""
+    import requests, html as _html
+    out = {}
+    try:
+        r = requests.get("https://www.instagram.com/" + username + "/", headers=_IG_UA, timeout=10)
+        text = _html.unescape(r.text)
+        m = re.search(r"([\d.,]+[KM]?) Followers, ([\d.,]+[KM]?) Following, ([\d.,]+[KM]?) Posts", text)
+        if m:
+            out.update(followers=_ig_num(m.group(1)), following=_ig_num(m.group(2)), posts_count=_ig_num(m.group(3)))
+        m = re.search(r'og:title" content="([^"]*?) \(@', text)
+        if m:
+            out["full_name"] = m.group(1).strip()[:100]
+    except Exception:
+        pass
+    return out
+
+@app.route("/api/add-by-link", methods=["POST"])
+@login_required
+def api_add_by_link():
+    d = request.json or {}
+    try:
+        rating = int(d.get("rating") or 0)
+    except (TypeError, ValueError):
+        rating = 0
+    if rating < 1 or rating > 5:
+        return jsonify({"ok": False, "error": "Pick a rating from 1 to 5."}), 400
+    username = ig_username_from_input(d.get("url"))
+    if not username:
+        return jsonify({"ok": False, "error": "Couldn't find an Instagram username in that link."}), 400
+    db = get_db()
+    row = db.execute("SELECT id, full_name, followers FROM prospects WHERE username=?", [username]).fetchone()
+    created = False
+    if not row:
+        info = ig_profile_basics(username)
+        db.execute("""INSERT INTO prospects (username, full_name, bio, followers, following, posts_count,
+                      profile_url, source_brands_str, recent_images) VALUES (?,?,?,?,?,?,?,?,?)""",
+                   [username, info.get("full_name", ""), "", info.get("followers", 0), info.get("following", 0),
+                    info.get("posts_count", 0), "https://www.instagram.com/" + username + "/", "added by hand", "[]"])
+        row = db.execute("SELECT id, full_name, followers FROM prospects WHERE username=?", [username]).fetchone()
+        created = True
+    db.execute("""INSERT INTO ratings (prospect_id, user_id, rating, updated_at) VALUES (?,?,?,CURRENT_TIMESTAMP)
+                  ON CONFLICT(prospect_id, user_id) DO UPDATE SET rating=excluded.rating, updated_at=CURRENT_TIMESTAMP""",
+               [row["id"], session["user_id"], rating])
+    db.commit()
+    oa.auto_draft_async(DB_PATH, row["id"])
+    return jsonify({"ok": True, "username": username, "full_name": row["full_name"] or "",
+                    "followers": row["followers"] or 0, "created": created, "rating": rating})
+
+
 @app.route("/api/update_row", methods=["POST"])
 @login_required
 def api_update_row():
@@ -1509,6 +1613,13 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;backgrou
 #reviewed{display:none;padding:80px 24px 40px}
 .reviewed-header{display:flex;justify-content:space-between;align-items:center;margin-bottom:20px}
 .reviewed-header h2{font-size:20px;font-weight:700}
+.add-link{display:flex;align-items:center;gap:8px;margin:-8px 0 18px;flex-wrap:wrap}
+.add-link input{flex:1;min-width:260px;max-width:460px;padding:9px 12px;border:1px solid #ddd;border-radius:8px;font-size:14px}
+.add-link button{padding:9px 14px;border-radius:8px;border:1px solid #111;background:#111;color:#fff;font-size:14px;cursor:pointer}
+.add-link .rate-pick{display:none;align-items:center;gap:6px;font-size:14px;color:#333}
+.add-link .rate-pick button{background:#fff;color:#111;border:1px solid #ccc;min-width:38px}
+.add-link .rate-pick button:hover{background:#111;color:#fff}
+.add-link-msg{font-size:13px;color:#555}
 .avg-rating-cell .avg-tooltip{
   display:none;position:absolute;bottom:calc(100% + 6px);left:50%;transform:translateX(-50%);
   background:#222;border-radius:8px;padding:8px 12px;white-space:nowrap;
@@ -1726,6 +1837,15 @@ tr:hover td{background:#fafafa}
   <div class="reviewed-header">
     <h2>Reviewed Profiles</h2>
     <span class="reviewed-meta" id="reviewed-count"></span>
+  </div>
+  <div class="add-link">
+    <input type="text" id="add-link-url" placeholder="Paste an Instagram link or @handle to add someone"
+           onkeydown="if(event.key==='Enter')askLinkRating()">
+    <button id="add-link-btn" onclick="askLinkRating()">Add</button>
+    <span class="rate-pick" id="add-link-rate">What rating?
+      <button onclick="submitLink(1)">1</button><button onclick="submitLink(2)">2</button><button onclick="submitLink(3)">3</button><button onclick="submitLink(4)">4</button><button onclick="submitLink(5)">5</button>
+      <button onclick="cancelLink()" style="border:none;color:#888">Cancel</button></span>
+    <span class="add-link-msg" id="add-link-msg"></span>
   </div>
   <div class="filter-bar">
     <input type="text" id="search" placeholder="Search name or handle…" oninput="renderTable()">
@@ -3177,6 +3297,36 @@ function setupDrag(card) {
 // ── Reviewed tab ───────────────────────────────────────────
 let reviewedUsers = [];
 
+function askLinkRating() {
+  const v = document.getElementById('add-link-url').value.trim();
+  const msg = document.getElementById('add-link-msg');
+  if (!v) { msg.textContent = 'Paste a link first.'; return; }
+  msg.textContent = '';
+  document.getElementById('add-link-btn').style.display = 'none';
+  document.getElementById('add-link-rate').style.display = 'flex';
+}
+function cancelLink() {
+  document.getElementById('add-link-rate').style.display = 'none';
+  document.getElementById('add-link-btn').style.display = '';
+}
+async function submitLink(rating) {
+  const input = document.getElementById('add-link-url');
+  const msg = document.getElementById('add-link-msg');
+  cancelLink();
+  msg.textContent = 'Adding…';
+  try {
+    const r = await fetch('/api/add-by-link', {method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({url: input.value.trim(), rating: rating})});
+    const d = await r.json();
+    if (!d.ok) { msg.textContent = d.error || 'Something went wrong.'; return; }
+    const f = d.followers ? ' · ' + Number(d.followers).toLocaleString() + ' followers' : '';
+    msg.textContent = (d.created ? 'Added @' : 'Already in the app, rated @') + d.username + ' a ' + d.rating + f;
+    input.value = '';
+    loadReviewed();
+  } catch (e) {
+    msg.textContent = 'Something went wrong. Try again.';
+  }
+}
 async function loadReviewed() {
   try {
     // Also fetch config so outreach_statuses dropdowns are populated
