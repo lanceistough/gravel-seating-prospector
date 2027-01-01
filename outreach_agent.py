@@ -224,14 +224,14 @@ ELIGIBLE_SQL = """
            p.source_brands_str, p.score,
            COALESCE(m.outreach_status, '') AS outreach_status,
            COALESCE(m.notes, '') AS notes, m.updated_at AS meta_updated_at,
-           AVG(r.rating) AS avg_rating
+           AVG(r.rating) AS avg_rating, COALESCE(p.big_reach, 0) AS big_reach
     FROM prospects p
     JOIN ratings r ON r.prospect_id = p.id AND r.rating > 0
     LEFT JOIN prospect_meta m ON m.prospect_id = p.id
     WHERE (p.excluded IS NULL OR p.excluded = '')
     {extra}
     GROUP BY p.id
-    HAVING AVG(r.rating) >= ?
+    HAVING (AVG(r.rating) >= ? OR p.big_reach = 1)
 """
 
 
@@ -471,7 +471,7 @@ def load_prospect(db, prospect_id=None, username=None):
         extra, arg = "AND p.id = ?", prospect_id
     else:
         extra, arg = "AND p.username = ?", username
-    sql = ELIGIBLE_SQL.format(extra=extra).replace("HAVING AVG(r.rating) >= ?", "")
+    sql = ELIGIBLE_SQL.format(extra=extra).replace("HAVING (AVG(r.rating) >= ? OR p.big_reach = 1)", "")
     row = db.execute(sql, [arg]).fetchone()
     return dict(row) if row and row["id"] is not None else None, pb
 
@@ -638,8 +638,8 @@ def auto_queue_first_dms(db, pb):
           AND p.id NOT IN (SELECT prospect_id FROM beeper_chats WHERE chat_id IS NOT NULL AND chat_id != '')
           AND p.id NOT IN (SELECT prospect_id FROM outreach_messages WHERE status != 'draft')
           AND p.id NOT IN (SELECT prospect_id FROM shipments)
-        GROUP BY p.id HAVING AVG(r.rating) >= ?
-        ORDER BY AVG(r.rating) DESC, MAX(p.score) DESC LIMIT ?""", [pb["min_rating"], room]).fetchall()
+        GROUP BY p.id HAVING (AVG(r.rating) >= ? OR p.big_reach = 1)
+        ORDER BY MAX(AVG(r.rating), CASE WHEN p.big_reach = 1 THEN 4 ELSE 0 END) DESC, MAX(p.score) DESC LIMIT ?""", [pb["min_rating"], room]).fetchall()
     for r in rows:
         db.execute("DELETE FROM outreach_messages WHERE prospect_id=? AND status='draft' AND stage='first_dm'", [r[0]])
         db.execute("""INSERT INTO outreach_messages (prospect_id, stage, draft, final_text, status,
@@ -662,6 +662,7 @@ def sync_state(db):
         WHERE (p.excluded IS NULL OR p.excluded = '') AND (
               p.id IN (SELECT prospect_id FROM ratings WHERE rating > 0
                        GROUP BY prospect_id HAVING AVG(rating) >= ?)
+           OR p.big_reach = 1
            OR p.id IN (SELECT prospect_id FROM outreach_messages)
            OR p.id IN (SELECT prospect_id FROM prospect_meta
                        WHERE outreach_status NOT IN ('', 'Not Contacted')))
@@ -855,7 +856,8 @@ def auto_draft_async(db_path, prospect_id):
             prospect, pb = load_prospect(db, prospect_id=prospect_id)
             if not pb.get("auto_draft"):
                 return
-            if not prospect or prospect["avg_rating"] is None or prospect["avg_rating"] < pb["min_rating"]:
+            if not prospect or prospect["avg_rating"] is None or (
+                    prospect["avg_rating"] < pb["min_rating"] and not prospect["big_reach"]):
                 return
             draft_for(db, prospect_id=prospect_id, only_if_missing=True)
         except Exception as e:  # background: never crash the worker

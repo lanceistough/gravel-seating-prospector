@@ -146,6 +146,12 @@ def init_db():
     if "excluded" not in pcols:
         db.execute("ALTER TABLE prospects ADD COLUMN excluded TEXT DEFAULT ''")
         print("→ Added excluded column to prospects.")
+    # Not a great fit, but a big following: still gets the DM and a box whatever the rating
+    if "big_reach" not in pcols:
+        try:
+            db.execute("ALTER TABLE prospects ADD COLUMN big_reach INTEGER DEFAULT 0")
+        except sqlite3.OperationalError:
+            pass  # the other web worker added it first
     oa.init_outreach_tables(db)
     shipping.init_tables(db)
     db.commit()
@@ -283,7 +289,7 @@ def api_reviewed():
         users = db.execute("SELECT id, name, email FROM users ORDER BY created_at").fetchall()
         rows  = db.execute("""
             SELECT p.id AS pid, p.username, p.full_name, p.followers, p.profile_url,
-                   p.source_brands_str, p.score, p.bio,
+                   p.source_brands_str, p.score, p.bio, p.big_reach,
                    m.notes, m.outreach_status, m.address_collected,
                    m.product_sent, m.posted_about_gravel,
                    r.user_id, r.rating
@@ -309,6 +315,7 @@ def api_reviewed():
                     "source_brands_str": row["source_brands_str"] or "",
                     "_pid": row["pid"],
                     "score": float(row["score"] or 0),
+                    "big_reach": bool(row["big_reach"]),
                     "notes": row["notes"] or "",
                     "outreach_status": row["outreach_status"] or "",
                     "ratings": {}
@@ -352,6 +359,8 @@ def api_rate():
         ON CONFLICT(prospect_id, user_id) DO UPDATE SET
           rating=excluded.rating, updated_at=CURRENT_TIMESTAMP
     """, [prospect["id"], session["user_id"], rating])
+    if data.get("big_reach"):
+        db.execute("UPDATE prospects SET big_reach=1 WHERE id=?", [prospect["id"]])
     db.commit()
     if isinstance(rating, (int, float)) and rating >= 1:
         oa.auto_draft_async(DB_PATH, prospect["id"])
@@ -455,10 +464,13 @@ def api_add_by_link():
     db.execute("""INSERT INTO ratings (prospect_id, user_id, rating, updated_at) VALUES (?,?,?,CURRENT_TIMESTAMP)
                   ON CONFLICT(prospect_id, user_id) DO UPDATE SET rating=excluded.rating, updated_at=CURRENT_TIMESTAMP""",
                [row["id"], session["user_id"], rating])
+    if d.get("big_reach"):
+        db.execute("UPDATE prospects SET big_reach=1 WHERE id=?", [row["id"]])
     db.commit()
     oa.auto_draft_async(DB_PATH, row["id"])
     return jsonify({"ok": True, "username": username, "full_name": row["full_name"] or "",
-                    "followers": row["followers"] or 0, "created": created, "rating": rating})
+                    "followers": row["followers"] or 0, "created": created, "rating": rating,
+                    "big_reach": bool(d.get("big_reach"))})
 
 
 @app.route("/api/update_row", methods=["POST"])
@@ -493,6 +505,28 @@ def api_update_row():
         """, [prospect["id"], value])
     db.commit()
     return jsonify({"ok": True})
+
+@app.route("/api/big-reach", methods=["POST"])
+@login_required
+def api_big_reach():
+    """Turn "big following, send anyway" on or off for a rated creator."""
+    d = request.json or {}
+    db = get_db()
+    row = db.execute("SELECT id FROM prospects WHERE username=?", [d.get("username")]).fetchone()
+    if not row:
+        return jsonify({"ok": False, "error": "unknown prospect"}), 404
+    on = 1 if d.get("on") else 0
+    db.execute("UPDATE prospects SET big_reach=? WHERE id=?", [on, row["id"]])
+    if not on:
+        # Take back an automatic first DM that hasn't gone out, if the rating alone wouldn't earn it
+        avg = db.execute("SELECT AVG(rating) FROM ratings WHERE prospect_id=? AND rating>0", [row["id"]]).fetchone()[0] or 0
+        if avg < oa.get_playbook(db)["min_rating"]:
+            db.execute("""DELETE FROM outreach_messages WHERE prospect_id=? AND status='queued'
+                          AND source='auto-stock'""", [row["id"]])
+    db.commit()
+    if on:
+        oa.auto_draft_async(DB_PATH, row["id"])
+    return jsonify({"ok": True, "big_reach": bool(on)})
 
 @app.route("/api/exclude", methods=["POST"])
 @login_required
@@ -1001,6 +1035,7 @@ def api_sync_candidates():
     db = get_db()
     rows = db.execute("""
         SELECT p.id, p.username, p.full_name, p.followers, p.bio, p.source_brands_str,
+               COALESCE(p.big_reach, 0) AS big_reach,
                ROUND(AVG(r.rating), 2) AS avg_rating, COUNT(r.rating) AS n_ratings,
                COALESCE(m.outreach_status, '') AS outreach_status,
                COALESCE(m.address_collected, '') AS address_collected,
@@ -1572,6 +1607,11 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;backgrou
 .card-brands{display:flex;flex-wrap:wrap;gap:5px;margin-bottom:8px}
 .follower-badge{display:inline-block;background:#e7f7ec;color:#1e7a3c;font-size:12px;font-weight:600;padding:4px 10px;border-radius:999px;margin:4px 0 6px}
 .follower-badge-sm{color:#1e7a3c;font-weight:600}
+.reach-btn{margin-top:12px;padding:9px 18px;border:2px solid #ddd;border-radius:20px;background:white;font-size:13px;font-weight:600;color:#444;cursor:pointer;transition:all .15s}
+.reach-btn:hover{border-color:#111;color:#111}
+.reach-toggle{display:inline-block;margin-top:4px;padding:2px 8px;border:1px solid #e0e0e0;border-radius:999px;background:white;font-size:11px;font-weight:600;color:#999;cursor:pointer;white-space:nowrap}
+.reach-toggle:hover{border-color:#111;color:#111}
+.reach-toggle.on{background:#111;border-color:#111;color:#fff}
 .brand-tag{background:#f0f4ff;color:#3355aa;font-size:11px;padding:3px 8px;
            border-radius:20px;font-weight:500}
 .image-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:3px;
@@ -1819,9 +1859,11 @@ tr:hover td{background:#fafafa}
     <button class="rating-btn" onclick="rate(4)">4</button>
     <button class="rating-btn" onclick="rate(5)">5</button>
   </div>
+  <button id="reach-btn" class="reach-btn" style="display:none" onclick="rate(2, true)"
+    title="Saves a 2, and they still get the DM and a box">📣 Not a great fit, big following: send anyway</button>
   <div id="rating-bar" style="display:none"></div>
   <div id="counter" style="display:none"></div>
-  <div id="hint" style="display:none">← / → to swipe &nbsp;•&nbsp; 1–5 to rate &nbsp;•&nbsp; ↑ or click @handle to open profile</div>
+  <div id="hint" style="display:none">← / → to swipe &nbsp;•&nbsp; 1–5 to rate &nbsp;•&nbsp; B for big following &nbsp;•&nbsp; ↑ or click @handle to open profile</div>
   <div id="popup-blocked-msg" style="display:none;margin-top:10px;padding:8px 14px;background:#fff3cd;border:1px solid #ffc107;border-radius:8px;font-size:12px;color:#856404;max-width:380px;text-align:center">
     ⚠️ Popups are blocked. Click the address bar icon to <strong>allow popups for localhost:5001</strong>, then click any @handle to reopen.
   </div>
@@ -1844,6 +1886,7 @@ tr:hover td{background:#fafafa}
     <button id="add-link-btn" onclick="askLinkRating()">Add</button>
     <span class="rate-pick" id="add-link-rate">What rating?
       <button onclick="submitLink(1)">1</button><button onclick="submitLink(2)">2</button><button onclick="submitLink(3)">3</button><button onclick="submitLink(4)">4</button><button onclick="submitLink(5)">5</button>
+      <button onclick="submitLink(2, true)" title="Saves a 2, and they still get the DM and a box">📣 Big following, send anyway</button>
       <button onclick="cancelLink()" style="border:none;color:#888">Cancel</button></span>
     <span class="add-link-msg" id="add-link-msg"></span>
   </div>
@@ -1853,6 +1896,7 @@ tr:hover td{background:#fafafa}
     <button class="filter-btn" data-min="4" data-max="5" onclick="setFilter(this)">★★★★+</button>
     <button class="filter-btn" data-min="3" data-max="5" onclick="setFilter(this)">★★★+</button>
     <button class="filter-btn" data-min="1" data-max="2" onclick="setFilter(this)">Low</button>
+    <button class="filter-btn" data-min="1" data-max="5" data-reach="1" onclick="setFilter(this)">📣 Big following</button>
     <label style="display:flex;align-items:center;gap:6px;font-size:13px;color:#555;margin-left:8px;white-space:nowrap">
       <input type="checkbox" id="hide-messaged" style="width:auto" onchange="renderTable()"> Hide already messaged</label>
   </div>
@@ -2160,7 +2204,7 @@ let current = 0;
 let profileWindow = null;
 let started = false;
 let sortCol = 'avg_rating', sortAsc = false;
-let filterMin = 1, filterMax = 5;
+let filterMin = 1, filterMax = 5, filterReach = false;
 
 // ── Tab switching ──────────────────────────────────────────
 const TABS = ['pipeline','discover','reviewed','shipping','partners','settings','analysis'];
@@ -3125,6 +3169,7 @@ function startReviewing() {
   document.getElementById('start-screen').style.display = 'none';
   document.getElementById('card-container').style.display = 'block';
   document.getElementById('buttons').style.display = 'flex';
+  document.getElementById('reach-btn').style.display = 'inline-block';
   document.getElementById('counter').style.display = 'block';
   document.getElementById('hint').style.display = 'block';
   showCard();
@@ -3178,6 +3223,7 @@ function showCard(skipPopup) {
   if (current >= allProspects.length) {
     container.style.display = 'none';
     document.getElementById('buttons').style.display = 'none';
+    document.getElementById('reach-btn').style.display = 'none';
     document.getElementById('done-screen').style.display = 'block';
     closeProfileWindow();
     return;
@@ -3227,12 +3273,12 @@ function openProfile() {
   if (current < allProspects.length) openProfileWindow(allProspects[current].profile_url);
 }
 
-async function rate(value) {
+async function rate(value, bigReach) {
   if (current >= allProspects.length) return;
   const p = allProspects[current];
   p.rating = value;
   fetch('/api/rate', {method:'POST', headers:{'Content-Type':'application/json'},
-    body: JSON.stringify({username: p.username, rating: value})});
+    body: JSON.stringify({username: p.username, rating: value, big_reach: !!bigReach})});
 
   const next = allProspects[current + 1];
   if (next) {
@@ -3271,6 +3317,8 @@ document.addEventListener('keydown', e => {
   else if (e.key==='ArrowRight') swipe('right');
   else if (e.key==='ArrowUp') openProfile();
   else if (['1','2','3','4','5'].includes(e.key)) rate(parseInt(e.key));
+  else if (e.key.toLowerCase()==='b' && !e.metaKey && !e.ctrlKey && !e.altKey && started &&
+           document.getElementById('discover').style.display !== 'none') rate(2, true);
 });
 
 function setupDrag(card) {
@@ -3309,18 +3357,18 @@ function cancelLink() {
   document.getElementById('add-link-rate').style.display = 'none';
   document.getElementById('add-link-btn').style.display = '';
 }
-async function submitLink(rating) {
+async function submitLink(rating, bigReach) {
   const input = document.getElementById('add-link-url');
   const msg = document.getElementById('add-link-msg');
   cancelLink();
   msg.textContent = 'Adding…';
   try {
     const r = await fetch('/api/add-by-link', {method: 'POST', headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({url: input.value.trim(), rating: rating})});
+      body: JSON.stringify({url: input.value.trim(), rating: rating, big_reach: !!bigReach})});
     const d = await r.json();
     if (!d.ok) { msg.textContent = d.error || 'Something went wrong.'; return; }
     const f = d.followers ? ' · ' + Number(d.followers).toLocaleString() + ' followers' : '';
-    msg.textContent = (d.created ? 'Added @' : 'Already in the app, rated @') + d.username + ' a ' + d.rating + f;
+    msg.textContent = (d.created ? 'Added @' : 'Already in the app, rated @') + d.username + ' a ' + d.rating + f + (d.big_reach ? ' · 📣 big following, sending anyway' : '');
     input.value = '';
     loadReviewed();
   } catch (e) {
@@ -3354,7 +3402,17 @@ function setFilter(btn) {
   btn.classList.add('active');
   filterMin = parseInt(btn.dataset.min);
   filterMax = parseInt(btn.dataset.max);
+  filterReach = !!btn.dataset.reach;
   renderTable();
+}
+
+async function toggleReach(username) {
+  const r = reviewedData.find(x => x.username === username);
+  if (!r) return;
+  const res = await fetch('/api/big-reach', {method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({username: username, on: !r.big_reach})});
+  const d = await res.json();
+  if (d.ok) { r.big_reach = d.big_reach; renderTable(); }
 }
 
 function sortBy(col) {
@@ -3367,6 +3425,7 @@ function renderTable() {
   let rows = reviewedData.filter(r => {
     const rating = parseFloat(r.avg_rating)||0;
     if (rating < filterMin || rating > filterMax) return false;
+    if (filterReach && !r.big_reach) return false;
     if (q && !`${r.full_name} ${r.username}`.toLowerCase().includes(q)) return false;
     if (document.getElementById('hide-messaged').checked && r.dm) return false;
     return true;
@@ -3414,6 +3473,8 @@ function renderTable() {
           <span style="font-weight:700;color:${avgColor};cursor:default">${avg}</span>
           <div class="avg-tooltip">${tooltipHtml}</div>
         </div>
+        ${avg < 3 || r.big_reach ? `<div><button class="reach-toggle ${r.big_reach ? 'on' : ''}" onclick="toggleReach('${r.username}')"
+          title="${r.big_reach ? 'They get the DM and a box whatever the rating. Click to turn off.' : 'Not a great fit but a big following? Click to send them stuff anyway.'}">📣 ${r.big_reach ? 'Sending anyway' : 'Send anyway'}</button></div>` : ''}
       </td>
       <td class="t-status">${stageTag(r.username)}</td>
       <td class="t-notes">
